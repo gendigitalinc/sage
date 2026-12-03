@@ -1,9 +1,12 @@
-import { randomUUID } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import {
+	amsiDetectionName,
+	amsiReportingData,
 	type Branding,
 	buildSageProxyEnvelope,
 	buildSkillCheckSignal,
 	defaultBranding,
+	formatReportingDetectionName,
 	getInstallationId,
 	getRecentEntries,
 	type HookType,
@@ -18,6 +21,7 @@ import {
 	readProductJsonVersion,
 	resolveEndpoint,
 	resolveSkillVerdictEntryId,
+	scrubHomePath,
 	skillCacheTtlMs,
 } from "@gendigital/sage-core";
 import type { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
@@ -58,6 +62,41 @@ type AuditSkillVerdictEntry = {
 	verdict?: unknown;
 	summary?: unknown;
 	signals?: unknown;
+};
+
+type AuditPluginScanEntry = {
+	type?: unknown;
+	timestamp?: unknown;
+	agent_runtime?: unknown;
+	plugin_key?: unknown;
+	plugin_version?: unknown;
+	findings?: unknown;
+};
+
+type AuditPluginScanFinding = {
+	entry_id?: unknown;
+	threat_id?: unknown;
+	title?: unknown;
+	severity?: unknown;
+	artifact?: unknown;
+	source_file?: unknown;
+	detection_names?: unknown;
+	amsi_result?: unknown;
+};
+
+/** A reportable plugin_scan finding, flattened out of its parent audit entry. */
+type PluginScanFindingEntry = {
+	type: "plugin_scan";
+	entry_id: string;
+	timestamp?: unknown;
+	agent_runtime?: unknown;
+	plugin_key: string;
+	plugin_version?: unknown;
+	threat_id: string;
+	artifact: string;
+	severity?: unknown;
+	source_file?: unknown;
+	signals: Record<string, unknown>;
 };
 
 function asString(v: unknown): string | undefined {
@@ -212,11 +251,225 @@ function getConversationId(entry: AuditRuntimeVerdictEntry): string | undefined 
 	return asString(entry.conversation_id) ?? asString(entry.session_id);
 }
 
-function getEntryId(entry: AuditRuntimeVerdictEntry | AuditSkillVerdictEntry): string | undefined {
+/**
+ * Rebuild the canonical FP signal for a stored plugin-scan finding.
+ *
+ * New findings carry `detection_names` (pipe-separated names from the URL
+ * reputation service, file reputation names, or the derived AMSI label — the
+ * backend FP-report lookup key).
+ * Findings logged before that field existed fall back to the threat id as the
+ * detection name: degraded, but still enough to file a report; the free-text
+ * comment carries the rest.
+ *
+ * SKILL_CHECK findings are excluded — they are reported through the
+ * authoritative skill_verdict path, which dedupes by skill id. EXCEPTION-DENY
+ * findings come from the user's own exception config, so neither is a
+ * detection the backend could resolve as a false positive.
+ */
+function pluginFindingSignals(
+	finding: AuditPluginScanFinding,
+	pluginKey: string,
+): Record<string, unknown> | undefined {
+	const threatId = asString(finding.threat_id) ?? "";
+	const artifact = asString(finding.artifact);
+	if (!artifact) return undefined;
+	const detectionNames = Array.isArray(finding.detection_names)
+		? finding.detection_names.filter(
+				(name): name is string => typeof name === "string" && name.length > 0,
+			)
+		: [];
+	if (threatId === "URL_CHECK") {
+		const names = detectionNames.length > 0 ? detectionNames : ["URL_CHECK"];
+		return { url_checks: names.map((name) => ({ detection_name: name, url: artifact })) };
+	}
+	if (threatId === "FILE_CHECK") {
+		const names = detectionNames.length > 0 ? detectionNames : ["FILE_CHECK"];
+		return { file_checks: names.map((name) => ({ detection_name: name, file_sha256: artifact })) };
+	}
+	if (threatId === "AMSI_SCAN") {
+		const contentName = asString(finding.source_file);
+		if (!contentName) return undefined;
+		// Pre-upgrade findings carry neither detection_names nor amsi_result, but
+		// their title ("AMSI detection (result=32768)") still holds the numeric
+		// result, from which the canonical reporting name is rebuilt.
+		const amsiResult =
+			typeof finding.amsi_result === "number"
+				? Math.trunc(finding.amsi_result)
+				: parseLegacyAmsiResult(asString(finding.title));
+		if (amsiResult === undefined) return undefined;
+		const detectionName =
+			detectionNames[0] ??
+			formatReportingDetectionName(
+				amsiDetectionName(amsiResult),
+				"amsi",
+				amsiReportingData(amsiResult),
+			);
+		return {
+			amsi_checks: [
+				{
+					detection_name: detectionName,
+					// Plugin-qualified scan target, matching what the scanner passed to
+					// the AMSI engine.
+					content_name: `${pluginKey}/${contentName}`,
+					amsi_result: amsiResult,
+					// The stored artifact is the scanner's capped content snippet — the
+					// only sample evidence an AMSI report carries (the synthesized name
+					// alone cannot identify the scanned content).
+					// Home-path scrubbed like runtime AMSI signals (buildAmsiSignal): plugin
+					// file content may embed absolute paths, and the backend must never
+					// receive the user's home directory.
+					...(artifact ? { content_snippet: scrubHomePath(artifact) } : {}),
+				},
+			],
+		};
+	}
+	// Unmatched threat types are deliberately not FP-reportable as plugin
+	// findings: SKILL_CHECK findings go through the authoritative skill_verdict
+	// path (which dedupes by skill id), and EXCEPTION-DENY findings originate
+	// from the user's own exception config — neither is a backend detection
+	// that an FP report could resolve.
+	return undefined;
+}
+
+/**
+ * Extract the numeric AMSI result from a legacy finding title
+ * ("AMSI detection (result=32768)"). Pre-upgrade findings stored it nowhere
+ * else, yet it is all that is needed to rebuild the canonical signal.
+ */
+function parseLegacyAmsiResult(title: string | undefined): number | undefined {
+	const match = /result=(\d+)/.exec(title ?? "");
+	if (!match) return undefined;
+	const parsed = Number.parseInt(match[1] ?? "", 10);
+	return Number.isFinite(parsed) && parsed >= 0 ? parsed : undefined;
+}
+
+/**
+ * Identity of a plugin-scan finding, used for deduplication and for the
+ * deterministic fallback entry_id of pre-upgrade findings.
+ *
+ * AMSI artifacts are capped content snippets, not identities: two different
+ * files can share a prefix (e.g. the same license header), so the source file
+ * disambiguates them. All other threat types identify by artifact alone.
+ */
+function pluginFindingIdentityKey(finding: {
+	plugin_key: string;
+	threat_id: string;
+	artifact: string;
+	source_file?: unknown;
+}): string {
+	const base = `${finding.plugin_key}|${finding.threat_id}|${finding.artifact}`;
+	if (finding.threat_id !== "AMSI_SCAN") return base;
+	return `${base}|${asString(finding.source_file) ?? ""}`;
+}
+
+/**
+ * Flatten every `plugin_scan` audit entry into per-finding reportable
+ * entries, in append order, without deduplicating.
+ *
+ * Findings written before per-finding entry_ids existed get a deterministic
+ * fallback id derived from the finding's identity key (see
+ * {@link pluginFindingIdentityKey}) — the same pattern as pre-upgrade skill
+ * cache rows — so historical incidents stay reportable.
+ */
+function flattenPluginScanFindings(entries: unknown[]): PluginScanFindingEntry[] {
+	const flattened: PluginScanFindingEntry[] = [];
+	for (const raw of entries) {
+		if (!raw || typeof raw !== "object" || Array.isArray(raw)) continue;
+		const entry = raw as AuditPluginScanEntry;
+		if (entry.type !== "plugin_scan") continue;
+		const pluginKey = asString(entry.plugin_key);
+		if (!pluginKey) continue;
+		const findings = Array.isArray(entry.findings) ? entry.findings : [];
+		for (const rawFinding of findings) {
+			if (!rawFinding || typeof rawFinding !== "object" || Array.isArray(rawFinding)) continue;
+			const finding = rawFinding as AuditPluginScanFinding;
+			const signals = pluginFindingSignals(finding, pluginKey);
+			if (!signals) continue;
+			const threatId = asString(finding.threat_id) ?? "";
+			const artifact = asString(finding.artifact) ?? "";
+			const identityKey = pluginFindingIdentityKey({
+				plugin_key: pluginKey,
+				threat_id: threatId,
+				artifact,
+				source_file: finding.source_file,
+			});
+			flattened.push({
+				type: "plugin_scan",
+				entry_id:
+					asString(finding.entry_id) ?? createHash("sha256").update(identityKey).digest("hex"),
+				timestamp: entry.timestamp,
+				agent_runtime: entry.agent_runtime,
+				plugin_key: pluginKey,
+				plugin_version: entry.plugin_version,
+				threat_id: threatId,
+				artifact,
+				severity: finding.severity,
+				source_file: finding.source_file,
+				signals,
+			});
+		}
+	}
+	return flattened;
+}
+
+/**
+ * Keep only the newest flattened finding per finding identity, for listing.
+ *
+ * Session-start scan results are re-logged every session while the finding
+ * stays cached, so one long-standing detection can appear dozens of times;
+ * deduping keeps the list proportional to the actual distinct detections.
+ * Later append order breaks timestamp ties (getRecentEntries appends), so a
+ * re-log with an identical timestamp still supersedes the older occurrence —
+ * matching the skill-verdict merge. Explicitly reported entry_ids are
+ * resolved against the full flattened list, not this deduped view, so an id
+ * listed in an earlier session stays reportable after a re-log mints a newer
+ * id for the same finding.
+ */
+function dedupePluginScanFindings(findings: PluginScanFindingEntry[]): PluginScanFindingEntry[] {
+	const latest = new Map<string, PluginScanFindingEntry>();
+	for (const finding of findings) {
+		const key = pluginFindingIdentityKey(finding);
+		const current = latest.get(key);
+		// Strict `>`: equal (or missing) timestamps fall through to the later
+		// appended finding, which is the newer occurrence.
+		if (current && getEntryTimestamp(current) > getEntryTimestamp(finding)) continue;
+		latest.set(key, finding);
+	}
+	return [...latest.values()];
+}
+
+/**
+ * Keep only the newest flattened finding per resolved entry_id, for explicit
+ * entry_id selection.
+ *
+ * Legacy findings share one deterministic fallback id across every logged
+ * occurrence, so resolving an explicit id against the raw flattened history
+ * would match — and submit — every occurrence as a separate duplicate report
+ * with the same event_id. Newer persisted UUIDs are unique by construction and
+ * pass through unchanged, so a stale id from an earlier session still
+ * resolves to its single occurrence. Later append order breaks timestamp ties.
+ */
+function dedupePluginFindingsById(findings: PluginScanFindingEntry[]): PluginScanFindingEntry[] {
+	const latest = new Map<string, PluginScanFindingEntry>();
+	for (const finding of findings) {
+		const current = latest.get(finding.entry_id);
+		// Strict `>`: equal (or missing) timestamps fall through to the later
+		// appended finding, which is the newer occurrence.
+		if (current && getEntryTimestamp(current) > getEntryTimestamp(finding)) continue;
+		latest.set(finding.entry_id, finding);
+	}
+	return [...latest.values()];
+}
+
+function getEntryId(
+	entry: AuditRuntimeVerdictEntry | AuditSkillVerdictEntry | PluginScanFindingEntry,
+): string | undefined {
 	return asString(entry.entry_id);
 }
 
-function getEntryTimestamp(entry: AuditRuntimeVerdictEntry | AuditSkillVerdictEntry): number {
+function getEntryTimestamp(
+	entry: AuditRuntimeVerdictEntry | AuditSkillVerdictEntry | PluginScanFindingEntry,
+): number {
 	const timestamp = Date.parse(asString(entry.timestamp) ?? "");
 	return Number.isFinite(timestamp) ? timestamp : 0;
 }
@@ -234,6 +487,66 @@ function asHookType(value: unknown): HookType | undefined {
 		return s;
 	}
 	return undefined;
+}
+
+/**
+ * Derived deny/ask for entries that carry no verdict of their own: skill
+ * analyzer verdicts (HIGH/CRITICAL) and plugin-scan finding severities.
+ * CRITICAL maps to deny, everything else to ask — the mapping the shipped
+ * skill-verdict flow established.
+ */
+function derivedNonRuntimeVerdict(value: string): "deny" | "ask" {
+	return value.trim().toUpperCase() === "CRITICAL" ? "deny" : "ask";
+}
+
+/**
+ * Type-specific report mapping for one selected audit entry.
+ *
+ * Runtime verdicts carry their own verdict, hook_type, and possible user
+ * override; skill and plugin-scan entries are SessionStart findings whose
+ * deny/ask verdict is derived. `runtimeEntry` is set only for runtime
+ * entries — the only kind carrying a content snapshot or user_override.
+ */
+type ReportEntryShape = {
+	runtimeEntry?: AuditRuntimeVerdictEntry;
+	toolType: string;
+	verdict: string;
+	userAction: "allowed" | "blocked";
+	hookType: HookType;
+};
+
+function reportEntryShape(
+	e: AuditRuntimeVerdictEntry | AuditSkillVerdictEntry | PluginScanFindingEntry,
+): ReportEntryShape {
+	if (isReportableSkillVerdictEntry(e)) {
+		return {
+			toolType: "Skill",
+			verdict: derivedNonRuntimeVerdict(asString(e.verdict) ?? ""),
+			userAction: "blocked",
+			hookType: "SessionStart",
+		};
+	}
+	if (e.type === "plugin_scan") {
+		const pluginScan = e as PluginScanFindingEntry;
+		return {
+			toolType: "Plugin",
+			// Session-start findings never block — they surface as a warning banner —
+			// so the derived verdict mirrors the skill mapping for uniform
+			// deny/ask handling downstream.
+			verdict: derivedNonRuntimeVerdict(asString(pluginScan.severity) ?? ""),
+			userAction: "blocked",
+			hookType: "SessionStart",
+		};
+	}
+	const runtimeEntry = e as AuditRuntimeVerdictEntry;
+	const verdict = asString(runtimeEntry.verdict) ?? "deny";
+	return {
+		runtimeEntry,
+		toolType: asString(runtimeEntry.tool_name) ?? "Unknown",
+		verdict,
+		userAction: verdict === "allow" || runtimeEntry.user_override === true ? "allowed" : "blocked",
+		hookType: asHookType(runtimeEntry.hook_type) ?? "PreToolUse",
+	};
 }
 
 async function postMultipart(
@@ -309,7 +622,7 @@ const ReportInputSchema = z.object({
  */
 function parseRuntimeAuditSignals(
 	raw: unknown,
-	options: { includePiContentSnippet?: boolean } = {},
+	options: { includePiContentSnippet?: boolean; includeAmsiContentSnippet?: boolean } = {},
 ): {
 	heuristics?: { detection_name?: string; rule_id: string; rule_version?: number }[];
 	url_checks?: { detection_name: string; url: string }[];
@@ -336,6 +649,9 @@ function parseRuntimeAuditSignals(
 } {
 	if (!raw || typeof raw !== "object" || Array.isArray(raw)) return {};
 	const includePiContentSnippet = options.includePiContentSnippet ?? true;
+	// AMSI snippets are untrusted scanned content — same redaction treatment as PI
+	// snippets for model-visible responses (listing, dry-run).
+	const includeAmsiContentSnippet = options.includeAmsiContentSnippet ?? true;
 	const obj = raw as Record<string, unknown>;
 
 	const heuristicsRaw = obj.heuristics;
@@ -448,7 +764,7 @@ function parseRuntimeAuditSignals(
 						detection_name,
 						content_name,
 						amsi_result,
-						...(content_snippet ? { content_snippet } : {}),
+						...(content_snippet && includeAmsiContentSnippet ? { content_snippet } : {}),
 					};
 				})
 				.filter(Boolean)
@@ -514,7 +830,7 @@ export function registerFalsePositiveTools(
 		"sage_list_audit_entries",
 		{
 			title: `${branding.name}: List Audit Entries`,
-			description: `List recent ${branding.name} runtime and Skill Analyzer audit entries. Runtime entries are optionally scoped to a conversation id; skill entries are global because analysis can finish outside the originating conversation. Useful for selecting entry_ids to report as false positives.`,
+			description: `List recent ${branding.name} runtime, Skill Analyzer, and plugin-scan audit entries. Runtime entries are optionally scoped to a conversation id; skill and plugin-scan entries are global. Plugin-scan findings come from the session-start scan of installed plugins/extensions. Useful for selecting entry_ids to report as false positives.`,
 			inputSchema: ListInputSchema,
 		},
 		async ({ conversation_id, limit }) => {
@@ -541,6 +857,7 @@ export function registerFalsePositiveTools(
 					[...entries, ...cachedSkills],
 					skillCacheTtlMs(config),
 				);
+				const pluginFindings = dedupePluginScanFindings(flattenPluginScanFindings(entries));
 
 				const inferredConversationId =
 					conversation_id ??
@@ -551,18 +868,17 @@ export function registerFalsePositiveTools(
 							.find((e) => !!getConversationId(e)) ?? {},
 					);
 
-				if (!inferredConversationId && skills.length === 0) {
+				if (!inferredConversationId && skills.length === 0 && pluginFindings.length === 0) {
 					complete("skipped", { skippedReason: "no_reportable_entries", entriesReturned: 0 });
-					return textResult("No reportable runtime or skill verdict entries found.", true);
+					return textResult("No reportable runtime, skill, or plugin-scan entries found.", true);
 				}
 
 				const filteredRuntime = inferredConversationId
 					? runtime.filter((e) => getConversationId(e) === inferredConversationId)
 					: [];
-				const selected: Array<AuditRuntimeVerdictEntry | AuditSkillVerdictEntry> = [
-					...filteredRuntime,
-					...skills,
-				]
+				const selected: Array<
+					AuditRuntimeVerdictEntry | AuditSkillVerdictEntry | PluginScanFindingEntry
+				> = [...filteredRuntime, ...skills, ...pluginFindings]
 					.sort((a, b) => getEntryTimestamp(a) - getEntryTimestamp(b))
 					.slice(-outputLimit);
 				const out = selected.map((entry) => {
@@ -582,6 +898,32 @@ export function registerFalsePositiveTools(
 							signals: signal ? { skill_checks: [signal] } : {},
 						};
 					}
+					if (entry.type === "plugin_scan") {
+						const pluginEntry = entry as PluginScanFindingEntry;
+						return {
+							type: "plugin_scan",
+							entry_id: getEntryId(pluginEntry),
+							timestamp: asString(pluginEntry.timestamp),
+							agent_runtime: asString(pluginEntry.agent_runtime),
+							plugin_key: pluginEntry.plugin_key,
+							plugin_version: asString(pluginEntry.plugin_version),
+							threat_id: pluginEntry.threat_id,
+							// AMSI artifacts are untrusted scanned content (potentially
+							// attacker-controlled) — never expose them in model-visible
+							// responses; they are retained only in backend submissions.
+							...(pluginEntry.threat_id === "AMSI_SCAN" ? {} : { artifact: pluginEntry.artifact }),
+							severity: asString(pluginEntry.severity),
+							// Session-start findings never block; they surface as a warning.
+							// Derived verdict mirrors the skill-verdict mapping so callers can
+							// treat deny/ask uniformly.
+							verdict: derivedNonRuntimeVerdict(asString(pluginEntry.severity) ?? ""),
+							source: asString(pluginEntry.source_file),
+							signals: parseRuntimeAuditSignals(pluginEntry.signals, {
+								includePiContentSnippet: false,
+								includeAmsiContentSnippet: false,
+							}),
+						};
+					}
 					const runtimeEntry = entry as AuditRuntimeVerdictEntry;
 					return {
 						type: "runtime_verdict",
@@ -599,6 +941,7 @@ export function registerFalsePositiveTools(
 						// text from this model-visible response.
 						signals: parseRuntimeAuditSignals(runtimeEntry.signals, {
 							includePiContentSnippet: false,
+							includeAmsiContentSnippet: false,
 						}),
 						content: readContent(runtimeEntry),
 					};
@@ -627,10 +970,10 @@ export function registerFalsePositiveTools(
 		{
 			title: `${branding.name}: Report False Positive`,
 			description:
-				`Report ${branding.name} runtime or Skill Analyzer audit entries as false positives to the backend. Runtime entries are scoped to the current conversation; skill entries require explicit entry_ids.\n\n` +
+				`Report ${branding.name} runtime, Skill Analyzer, or plugin-scan audit entries as false positives to the backend. Runtime entries are scoped to the current conversation; skill and plugin-scan entries require explicit entry_ids.\n\n` +
 				`USAGE — IMPORTANT:\n` +
-				`1. ALWAYS call \`sage_list_audit_entries\` FIRST to inspect the audit log and locate the specific runtime or skill verdict the user considers a false positive.\n` +
-				`2. ALWAYS pass the \`entry_ids\` parameter with just the relevant entry id(s); it is required for skill verdicts. Up to ${MAX_EXPLICIT_ENTRIES} entry_ids may be reported per call.\n` +
+				`1. ALWAYS call \`sage_list_audit_entries\` FIRST to inspect the audit log and locate the specific runtime, skill, or plugin-scan verdict the user considers a false positive.\n` +
+				`2. ALWAYS pass the \`entry_ids\` parameter with just the relevant entry id(s); it is required for skill and plugin-scan entries. Up to ${MAX_EXPLICIT_ENTRIES} entry_ids may be reported per call.\n` +
 				`3. Only when entry_id discovery is impossible should \`entry_ids\` be omitted; in that fallback at most ${MAX_IMPLICIT_ENTRIES} most recent deny/ask entries for the conversation are submitted, which may include irrelevant verdicts and floods the backend with noise.`,
 			inputSchema: ReportInputSchema,
 		},
@@ -672,6 +1015,13 @@ export function registerFalsePositiveTools(
 					[...entries, ...cachedSkills],
 					skillCacheTtlMs(config),
 				);
+				// Explicit entry_ids resolve against the full flattened history (not
+				// the deduped view), so an id listed in an earlier session stays
+				// reportable after a later session-start re-log minted a newer id for
+				// the same unchanged finding. Deduped by resolved entry_id first:
+				// legacy occurrences share one fallback id, and each id must map to
+				// exactly one submitted report.
+				const pluginFindings = dedupePluginFindingsById(flattenPluginScanFindings(entries));
 				const inferredConversationId =
 					conversation_id ??
 					getConversationId(
@@ -681,7 +1031,9 @@ export function registerFalsePositiveTools(
 							.find((e) => !!getConversationId(e)) ?? {},
 					);
 
-				let filtered: Array<AuditRuntimeVerdictEntry | AuditSkillVerdictEntry>;
+				let filtered: Array<
+					AuditRuntimeVerdictEntry | AuditSkillVerdictEntry | PluginScanFindingEntry
+				>;
 				if (entry_ids && entry_ids.length > 0) {
 					if (entry_ids.length > MAX_EXPLICIT_ENTRIES) {
 						complete("failed_validation", {
@@ -698,7 +1050,10 @@ export function registerFalsePositiveTools(
 					const scopedRuntime = inferredConversationId
 						? runtime.filter((e) => getConversationId(e) === inferredConversationId)
 						: [];
-					filtered = [...scopedRuntime, ...skills].filter((e) => {
+					// Plugin-scan findings, like skill verdicts, are global: they belong to
+					// no conversation, so they are matched by entry_id only and never fall
+					// into the implicit deny/ask fallback below.
+					filtered = [...scopedRuntime, ...skills, ...pluginFindings].filter((e) => {
 						const id = getEntryId(e);
 						return id !== undefined && wanted.has(id);
 					});
@@ -706,7 +1061,7 @@ export function registerFalsePositiveTools(
 					if (!inferredConversationId) {
 						complete("skipped", { skippedReason: "no_runtime_entries", reportsCount: 0 });
 						return textResult(
-							"No runtime_verdict entries found. Skill verdicts must be reported with explicit entry_ids.",
+							"No runtime_verdict entries found. Skill verdicts and plugin-scan findings must be reported with explicit entry_ids.",
 							true,
 						);
 					}
@@ -773,28 +1128,19 @@ export function registerFalsePositiveTools(
 				const reports = filtered
 					.map((e) => {
 						const isSkill = isReportableSkillVerdictEntry(e);
-						const runtimeEntry = isSkill ? undefined : (e as AuditRuntimeVerdictEntry);
+						const shape = reportEntryShape(e);
+						const runtimeEntry = shape.runtimeEntry;
 						const entry_id = getEntryId(e);
 						const timestamp = asString(e.timestamp) ?? new Date().toISOString();
 						const agent_runtime = asString(e.agent_runtime) ?? "unknown";
 						const analyzerVerdict = isSkill ? asString(e.verdict)?.toUpperCase() : undefined;
-						const tool_type = isSkill ? "Skill" : (asString(runtimeEntry?.tool_name) ?? "Unknown");
-						const verdict = isSkill
-							? analyzerVerdict === "CRITICAL"
-								? "deny"
-								: "ask"
-							: (asString(e.verdict) ?? "deny");
-						const wasAllowed =
-							!isSkill && (verdict === "allow" || runtimeEntry?.user_override === true);
-						const user_action = wasAllowed ? "allowed" : "blocked";
-						const hook_type = isSkill
-							? "SessionStart"
-							: (asHookType(runtimeEntry?.hook_type) ?? "PreToolUse");
 
 						// Dry-run output is returned directly to the model. Do not expose
-						// untrusted PI text there; preserve it only for backend reports.
+						// untrusted PI or AMSI-scanned text there; preserve both only for
+						// backend reports.
 						const signals = parseRuntimeAuditSignals(e.signals, {
 							includePiContentSnippet: !dry_run,
+							includeAmsiContentSnippet: !dry_run,
 						});
 						const content = runtimeEntry ? readContent(runtimeEntry) : {};
 						const contentSnippet = runtimeEntry ? readContentSnippet(runtimeEntry) : undefined;
@@ -825,10 +1171,10 @@ export function registerFalsePositiveTools(
 								config,
 							}),
 							block_event: {
-								hook_type,
-								tool_type,
-								verdict,
-								user_action,
+								hook_type: shape.hookType,
+								tool_type: shape.toolType,
+								verdict: shape.verdict,
+								user_action: shape.userAction,
 								timestamp,
 								...(Object.keys(bestEffortSignals).length > 0
 									? { signals: bestEffortSignals }

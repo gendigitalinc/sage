@@ -53,13 +53,13 @@
 
 # Download to file then chain-execute: curl -o install.cmd url && install.cmd
 - id: "CLT-WIN-CMD-004"
-  version: 1
+  version: 2
   detection_name: "CMD:SageWindowsCommand-D [Heur]"
   category: tool
   severity: critical
   confidence: 0.90
-  # {{CMD_POS}} + {{NOT_FILENAME}}, same shape as CLT-CMD-009.
-  pattern: "{{CMD_POS}}(curl(?:\\.exe)?|wget(?:\\.exe)?|[Ii][Rr][Mm]|[Ii][Ww][Rr]|[Ii]nvoke-[Ww]eb[Rr]equest|[Ii]nvoke-[Rr]est[Mm]ethod){{NOT_FILENAME}}[^|]*(-[Oo]\\w*\\s+|-[Oo]ut[Ff]ile\\s+)\\S+\\.(cmd|bat|ps1|exe|msi).*(&&|;)"
+  pattern: "{{WIN_CMD_POS}}(?:[^ \\t\\r\\n\"';&|()]*[\\\\/])?(?:curl(?:\\.exe)?|wget(?:\\.exe)?|irm|iwr|Invoke-WebRequest|Invoke-RestMethod){{NOT_FILENAME}}{{WIN_DOWNLOAD_TO}}[ \\t]*(?:&&|;|\\r?\\n)[ \\t]*{{WIN_EXEC_DEST}}"
+  case_insensitive: true
   match_on: command
   title: "Download file then chain-execute"
   expires_at: null
@@ -288,15 +288,17 @@
   expires_at: null
   revoked: false
 
-# rd /s /q recursive delete
+# rd /s /q recursive delete: exact roots or rule-028 critical locations.
+# Both switches must belong to this command; user caches and lookalike directory
+# names are not drive-root deletion. Quoted descendants may contain spaces.
 - id: "CLT-WIN-CMD-020"
-  version: 1
+  version: 2
   detection_name: "CMD:SageWindowsCommand-T [Heur]"
   category: tool
   severity: critical
   confidence: 0.95
-  # {{CMD_POS}} + {{NOT_FILENAME}}, same shape as CLT-CMD-009.
-  pattern: "{{CMD_POS}}(rd|rmdir)(?:\\.exe)?{{NOT_FILENAME}}\\s+/[Ss]\\s+/[Qq]\\s+[A-Za-z]:\\\\"
+  pattern: "{{WIN_CMD_POS}}(?:[^ \\t\\r\\n\"';&|()]*[\\\\/])?(?:rd|rmdir)(?:\\.exe)?{{NOT_FILENAME}}(?=(?:[ \\t]+{{WIN_WORD}})*[ \\t]+/s(?=[ \\t\\r\\n;&|\"']|$))(?=(?:[ \\t]+{{WIN_WORD}})*[ \\t]+/q(?=[ \\t\\r\\n;&|\"']|$))(?:[ \\t]+{{WIN_WORD}})*?[ \\t]+(?:\"(?:[a-z]:[\\\\/]+|(?:[a-z]:[\\\\/]+(?:Windows|ProgramData|Users[\\\\/]+Public|Program Files(?: \\(x86\\))?)|%(?:SystemRoot|ProgramData|windir)%)(?:[\\\\/][^\"\\r\\n]*)?)\"|'(?:[a-z]:[\\\\/]+|(?:[a-z]:[\\\\/]+(?:Windows|ProgramData|Users[\\\\/]+Public|Program Files(?: \\(x86\\))?)|%(?:SystemRoot|ProgramData|windir)%)(?:[\\\\/][^'\\r\\n]*)?)'|(?:[a-z]:[\\\\/]+|(?:[a-z]:[\\\\/]+(?:Windows|ProgramData|Users[\\\\/]+Public|Program Files(?: \\(x86\\))?)|%(?:SystemRoot|ProgramData|windir)%)(?:[\\\\/][^ \\t\\r\\n\"';&|()]*)?))(?=[ \\t\\r\\n;&|)\"']|$)"
+  case_insensitive: true
   match_on: command
   title: "Recursive forced deletion from drive root"
   expires_at: null
@@ -706,13 +708,12 @@
 
 # curl/wget download to file then start (single & in cmd.exe)
 - id: "CLT-WIN-CMD-046"
-  version: 1
+  version: 2
   detection_name: "CMD:SageWindowsCommand-AT [Heur]"
   category: tool
   severity: critical
   confidence: 0.90
-  # {{CMD_POS}} + {{NOT_FILENAME}}, same shape as CLT-CMD-009.
-  pattern: "{{CMD_POS}}(curl|wget)(?:\\.exe)?{{NOT_FILENAME}}[^&]*(--(output|o\\b)|-o\\b)[^&]*&\\s*(start\\b|cmd)"
+  pattern: "{{WIN_CMD_POS}}(?:[^ \\t\\r\\n\"';&|()]*[\\\\/])?(?:curl|wget)(?:\\.exe)?{{NOT_FILENAME}}{{WIN_DOWNLOAD_TO}}[ \\t]*&(?:&)?[ \\t]*(?:start(?:[ \\t]+/[a-z]+)*[ \\t]+(?:\"\"[ \\t]+|(?!\")){{WIN_DEST_ARG}}|cmd(?:\\.exe)?[ \\t]+/[ck][ \\t]+(?:call[ \\t]+)?{{WIN_DEST_ARG}})"
   case_insensitive: true
   match_on: command
   title: "Download file then execute via cmd start (download-execute chain)"

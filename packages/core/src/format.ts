@@ -12,6 +12,13 @@ import type { VersionCheckResult } from "./version-check.js";
 export const PAD = 12;
 export const SEPARATOR_WIDTH = 48;
 
+/**
+ * Display cap for a finding's artifact line in the session-start banner.
+ * Stored artifacts are canonical reporting evidence (full URLs can be very
+ * long) — the banner truncates for display only.
+ */
+const MAX_FINDING_ARTIFACT_DISPLAY = 200;
+
 export function severityEmoji(severity: string): string {
 	const s = severity.toLowerCase();
 	if (s === "critical") return "🚨";
@@ -134,7 +141,11 @@ function formatThreatBannerVerbose(
 			lines.push(kv("Threat", f.title));
 			lines.push(kv("Severity", f.severity.toUpperCase()));
 			if (f.artifact) {
-				lines.push(kv("Artifact", f.artifact));
+				const display =
+					f.artifact.length > MAX_FINDING_ARTIFACT_DISPLAY
+						? `${f.artifact.slice(0, MAX_FINDING_ARTIFACT_DISPLAY)}…`
+						: f.artifact;
+				lines.push(kv("Artifact", display));
 			}
 			lines.push(kv("Source", f.sourceFile));
 			if (f.recommendations && f.recommendations.length > 0) {

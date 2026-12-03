@@ -2,8 +2,10 @@
 # Author: Gen Digital Inc.
 # License: DRL-1.1 (see threats/LICENSE)
 #
-# These macros all serve one purpose: identifying which word in a command string
-# is the program being run. A rule with `match_on: command` receives the whole
+# Most macros identify which word in a command string is the program being run.
+# Scoped Windows fragments below also relate static download/execution operands.
+# Credential operand vocabulary, documented at the end, is shared separately.
+# A rule with `match_on: command` receives the whole
 # command line, with no shell parsing and no notion of argv[0], so a rule meaning
 # "this program is being executed" has to express that itself.
 #
@@ -191,3 +193,49 @@ NOT_COMPOUND_RIGHT: "(?![-\\w])"
 # to catch a self-referencing cycle, not to cap legitimate depth, so raise it
 # if a real change needs the extra pass rather than working around it here.
 NOT_AFTER_TEXT_CMD: "(?<!{{CMD_POS}}(?:grep|egrep|fgrep|rg|ag|ack|awk|sed|cat|head|tail|less|more|strings|echo|printf|findstr|type|Select-String|sls|Write-Output|Write-Host|Write-Verbose|Write-Debug|Compare-Object)\\b(?:[^;&|(\\n`]|(?<=[\"'])\\(){0,500})"
+
+# Windows command invocation and static download/execution operands.
+# WIN_SCAN alone can skip complete top-level commands, consuming quoted words
+# whole. Quoted payload scans stop at their closing delimiter; unquoted dispatch
+# has no further scan. Thus sibling dispatch commands cannot be repartitioned
+# into nested scopes. Up to two dispatch hops are recognized without a bound on
+# the number of preceding commands, wrapper tokens or assignments.
+# WIN_PREFIX recognizes the CMD_PREFIX wrapper families and simple assignments.
+# Wrapper options have explicit arity; quoted option/assignment values stay data.
+# No aliases, substitutions, escaped quotes or general shell parsing.
+# WIN_PS_FLAGS stops at -Command/-File payloads and implicit command/script words.
+# Only recognized host options are skipped; no-value switches cannot consume a
+# command word as their value.
+# WIN_DOWNLOAD_TO captures one static executable destination; WIN_EXEC_DEST
+# requires immediate execution of it (optional ./ or .\ prefix), not inspection,
+# another file, or deferred execution after an intervening command.
+WIN_WORD: "(?:\"[^\"\\r\\n]*\"|'[^'\\r\\n]*'|[^ \\t\\r\\n\"';&|()]+)(?=[ \\t\\r\\n\"';&|()]|$)"
+WIN_SCAN: "(?:(?:{{WIN_WORD}}|[ \\t]+(?![ \\t])|[;&|()\\r\\n])*?[;&|(\\r\\n])?[ \\t]*"
+WIN_PREFIX: "(?:env[ \\t]+(?:(?:-[i0v]|--(?:ignore-environment|null|debug))[ \\t]+|(?:-[uC]|--(?:unset|chdir))(?:[ \\t]+|=){{WIN_WORD}}[ \\t]+)*(?:--[ \\t]+)?|sudo[ \\t]+(?:(?:-[EHnSbk]+|--(?:set-home|non-interactive|stdin|background|reset-timestamp|preserve-env(?:=[a-z_][\\w,]*)?))[ \\t]+|(?:-[uUgC]|--(?:user|group|close-from|chdir|host))(?:[ \\t]+|=){{WIN_WORD}}[ \\t]+)*(?:--[ \\t]+)?|doas[ \\t]+(?:(?:-n)[ \\t]+|(?:-u)[ \\t]+{{WIN_WORD}}[ \\t]+)*(?:--[ \\t]+)?|nohup[ \\t]+(?:--[ \\t]+)?|time[ \\t]+(?:(?:-[pa]+|--(?:portability|append))[ \\t]+|(?:-[fo]|--(?:format|output))(?:[ \\t]+|=){{WIN_WORD}}[ \\t]+)*(?:--[ \\t]+)?|xargs[ \\t]+(?:(?:-[0rptx]+|--(?:null|no-run-if-empty|verbose|exit))[ \\t]+|(?:-[nPLIdsEa]|--(?:max-args|max-procs|max-lines|replace|delimiter|eof|arg-file))(?:[ \\t]+|=){{WIN_WORD}}[ \\t]+)*(?:--[ \\t]+)?|wsl(?:\\.exe)?[ \\t]+(?:(?:-[du]|--(?:distribution|user|cd))(?:[ \\t]+|=){{WIN_WORD}}[ \\t]+)*(?:(?:-e|--exec|--)[ \\t]+)?|[a-z_]\\w*=(?:{{WIN_WORD}})?[ \\t]+)*"
+WIN_SCAN_DQ: "(?:(?:'[^\"'\\r\\n]*'|[^ \\t\\r\\n\"';&|()]+(?=[ \\t\\r\\n\"';&|()]|$)|[ \\t]+(?![ \\t])|[;&|()\\r\\n])*?[;&|(\\r\\n])?[ \\t]*"
+WIN_SCAN_SQ: "(?:(?:\"[^\"'\\r\\n]*\"|[^ \\t\\r\\n\"';&|()]+(?=[ \\t\\r\\n\"';&|()]|$)|[ \\t]+(?![ \\t])|[;&|()\\r\\n])*?[;&|(\\r\\n])?[ \\t]*"
+WIN_SCAN_INNER: "(?:(?:[^ \\t\\r\\n\"';&|()]+(?=[ \\t\\r\\n\"';&|()]|$)|[ \\t]+(?![ \\t])|[;&|()\\r\\n])*?[;&|(\\r\\n])?[ \\t]*"
+WIN_PS_HOST: "(?:\"(?:[^\"\\r\\n]*[\\\\/])?(?:powershell|pwsh)(?:\\.exe)?\"|'(?:[^'\\r\\n]*[\\\\/])?(?:powershell|pwsh)(?:\\.exe)?'|(?:[^ \\t\\r\\n\"';&|()]*[\\\\/])?(?:powershell|pwsh)(?:\\.exe)?)(?=[ \\t]|$)"
+WIN_PS_FLAGS: "(?:[ \\t]+-(?:NoL|NoLo|NoLog|NoLogo|NoP|NoPr|NoPro|NoProf|NoProfi|NoProfil|NoProfile|NonI|NonIn|NonInt|NonInte|NonInter|NonIntera|NonInterac|NonInteract|NonInteracti|NonInteractiv|NonInteractive|NoE|NoEx|NoExi|NoExit|Sta|Mta|Login|Interactive)(?=[ \\t]|$)|[ \\t]+-(?:ExecutionPolicy|EP|Ex|Version|V|W|Wi|Win|Wind|Windo|Window|WindowS|WindowSt|WindowSty|WindowStyl|WindowStyle|InputFormat|OutputFormat|WorkingDirectory|WD|ConfigurationName|ConfigurationFile)[ \\t]+{{WIN_WORD}}|[ \\t]+-(?:e|ec|enc|enco|encod|encode|encoded|encodedc|encodedco|encodedcom|encodedcomm|encodedcomma|encodedcomman|encodedcommand)[ \\t]+(?:\"[A-Za-z0-9+/=]+\"|'[A-Za-z0-9+/=]+'|[A-Za-z0-9+/=]+)(?=[ \\t\\r\\n;&|\"']|$))*"
+# SSH requires a quoted remote command after known options and an unquoted host.
+# Under case-insensitive matching, skip only no-value flags without a value-taking
+# counterpart (not -C/-c, -f/-F or -M/-m), keeping option branches disjoint.
+WIN_SSH_DISPATCH: "(?:\"(?:[^\"\\r\\n]*[\\\\/])?ssh(?:\\.exe)?\"|'(?:[^'\\r\\n]*[\\\\/])?ssh(?:\\.exe)?'|(?:[^ \\t\\r\\n\"';&|()]*[\\\\/])?ssh(?:\\.exe)?)[ \\t]+(?:-[46AaKkTtXxYy]+[ \\t]+|-[BbcDEeFIiJLlmopRSWw](?:[ \\t]+|(?=[^ \\t])){{WIN_WORD}}[ \\t]+)*(?:--[ \\t]+)?(?![-\"'])[^ \\t\\r\\n\"';&|()<>]+[ \\t]+(?=[\"'])"
+WIN_DISPATCH: "(?:(?:\"(?:[^\"\\r\\n]*[\\\\/])?cmd(?:\\.exe)?\"|'(?:[^'\\r\\n]*[\\\\/])?cmd(?:\\.exe)?'|(?:[^ \\t\\r\\n\"';&|()]*[\\\\/])?cmd(?:\\.exe)?)[ \\t]+(?:/[a-z]+(?::[^ \\t\\r\\n\"']+)?[ \\t]+)*/[ck][ \\t]+|(?:\"(?:[^\"\\r\\n]*[\\\\/])?(?:{{POSIX_SHELLS}})(?:\\.exe)?\"|'(?:[^'\\r\\n]*[\\\\/])?(?:{{POSIX_SHELLS}})(?:\\.exe)?'|(?:[^ \\t\\r\\n\"';&|()]*[\\\\/])?(?:{{POSIX_SHELLS}})(?:\\.exe)?)[ \\t]+(?:-[\\w-]+[ \\t]+)*-[a-z]*c[ \\t]+(?=[\"']|[^ \\t\\r\\n\"']+(?:$|[;&|\\r\\n]))|{{WIN_PS_HOST}}{{WIN_PS_FLAGS}}[ \\t]+-c(?:ommand)?[ \\t]+|{{WIN_SSH_DISPATCH}})"
+WIN_UNQUOTED_DISPATCH: "{{WIN_DISPATCH}}(?![\"'])"
+WIN_QUOTED_SCAN: "{{WIN_DISPATCH}}(?:\"{{WIN_SCAN_DQ}}|'{{WIN_SCAN_SQ}})"
+WIN_INNER_QUOTED_SCAN: "{{WIN_DISPATCH}}[\"']{{WIN_SCAN_INNER}}"
+WIN_CMD_POS: "^{{WIN_SCAN}}{{WIN_PREFIX}}(?:{{WIN_UNQUOTED_DISPATCH}}[ \\t]*{{WIN_PREFIX}}(?:{{WIN_UNQUOTED_DISPATCH}}[ \\t]*{{WIN_PREFIX}}|{{WIN_QUOTED_SCAN}}{{WIN_PREFIX}})?|{{WIN_QUOTED_SCAN}}{{WIN_PREFIX}}(?:{{WIN_UNQUOTED_DISPATCH}}[ \\t]*{{WIN_PREFIX}}|{{WIN_INNER_QUOTED_SCAN}}{{WIN_PREFIX}})?)?"
+# Download arguments stop at redirection operators; descriptor duplication is
+# one redirection, not an execution separator. Words and redirections do not
+# overlap, including when attached without whitespace (URL>log, 2>&1).
+WIN_DOWNLOAD_WORD: "(?:\"[^\"\\r\\n]*\"|'[^'\\r\\n]*'|(?![0-9]*[<>])[^ \\t\\r\\n\"';&|()<>]+)(?=[ \\t\\r\\n\"';&|()<>]|$)"
+WIN_REDIRECT: "(?:[0-9]+)?(?:[<>]&[ \\t]*(?:[0-9]+|-)(?=[ \\t\\r\\n\"';&|()<>]|$)|(?:>>?|<)[ \\t]*{{WIN_DOWNLOAD_WORD}})"
+WIN_DOWNLOAD_TO: "(?:[ \\t]+{{WIN_DOWNLOAD_WORD}}|[ \\t]*{{WIN_REDIRECT}})*?[ \\t]+(?:-o|-OutFile|--output(?:-document)?|--o)[ \\t=]+(?=[\"']?(?<WIN_DEST>(?![-$%`])[^\"'$%`\\r\\n;&|<>]*?\\.(?:cmd|bat|ps1|exe|msi))(?=[\"' \\t\\r\\n;&|<>]|$))(?:\"\\k<WIN_DEST>\"|'\\k<WIN_DEST>'|\\k<WIN_DEST>(?=[ \\t\\r\\n;&|<>]|$))(?:[ \\t]+{{WIN_DOWNLOAD_WORD}}|[ \\t]*{{WIN_REDIRECT}})*"
+WIN_DEST_ARG: "(?:\"(?:\\.[\\\\/])?\\k<WIN_DEST>\"|'(?:\\.[\\\\/])?\\k<WIN_DEST>'|(?:\\.[\\\\/])?\\k<WIN_DEST>)(?=[ \\t\\r\\n;&|)\"']|$)"
+WIN_EXEC_DEST: "(?:(?:(?:&|\\.)[ \\t]+)?{{WIN_DEST_ARG}}|{{WIN_PS_HOST}}{{WIN_PS_FLAGS}}[ \\t]+(?:-(?:File|Command)[ \\t]+)?(?:&[ \\t]+)?{{WIN_DEST_ARG}}|(?:cmd(?:\\.exe)?[ \\t]+/[ck][ \\t]+(?:call[ \\t]+)?|call[ \\t]+|start(?:[ \\t]+/[a-z]+)*[ \\t]+(?:\"\"[ \\t]+|(?!\"))|Start-Process[ \\t]+(?:-FilePath[ \\t]+)?|(?:wscript|cscript)(?:\\.exe)?[ \\t]+|msiexec(?:\\.exe)?[ \\t]+/i[ \\t]+){{WIN_DEST_ARG}})"
+# Transfer/archive filename set for CLT-CRED-007/008 and CLT-WIN-CRED-010.
+# CLT-CRED-004 keeps its narrower legacy read list: broadening read-time alerts
+# is a separate coverage change, not part of repairing filename boundaries.
+# Both path separator styles are accepted; callers supply boundaries and globs.
+PROTECTED_CREDENTIAL_FILES: "(?:\\.env(?!\\S*\\.(example|sample|template|dist)\\b)(\\.\\w+)?|\\.aws[\\\\/]credentials|\\.ssh[\\\\/](id_rsa|id_ed25519|id_ecdsa|id_dsa)|\\.netrc|\\.pgpass|\\.npmrc|\\.pypirc|key\\.properties|\\.docker[\\\\/]config\\.json|kubeconfig|\\.kube[\\\\/]config|master\\.key|credentials\\.yml)"

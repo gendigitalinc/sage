@@ -1,5 +1,17 @@
-import { beforeAll, describe, expect, it } from "vitest";
-import type { HeuristicsEngine } from "../heuristics.js";
+import { resolve } from "node:path";
+import { beforeAll, describe, expect, it, vi } from "vitest";
+import { DecisionEngine } from "../engine.js";
+import { extractFromBash } from "../extractors.js";
+import { HeuristicsEngine } from "../heuristics.js";
+import { loadThreats } from "../threat-loader.js";
+import { nullLogger } from "../types.js";
+import {
+	ENCODED_PAYLOAD,
+	PRINTED_POWERSHELL,
+	WINDOWS_COMMAND_PREFIXES,
+	WINDOWS_EXECUTION_RULE_IDS,
+	WINDOWS_WRAPPED_OPERATIONS,
+} from "./fixtures/windows-execution.js";
 import { createMatcher, loadEngine } from "./test-helper.js";
 
 const matchCommand = createMatcher("command");
@@ -301,5 +313,344 @@ describe("Windows obfuscation threats", () => {
 	it("does not match a prose mention of powershell -bxor (016 FP)", () => {
 		const ids = matchCommand(engine, 'echo "powershell -bxor obfuscation is a classic technique"');
 		expect(ids).not.toContain("CLT-WIN-OBFUS-016");
+	});
+});
+
+describe("Executed PowerShell host switches", () => {
+	// Encoded payloads are host arguments of an executed PowerShell invocation.
+	const encodedExecutionCommands = [
+		`pwsh.exe -ENCODEDCOMMAND ${ENCODED_PAYLOAD}`,
+		`pwsh -NonInteractive -enc ${ENCODED_PAYLOAD}`,
+		["pwsh", "-NoPro", "-Win", "Hidden", "-enco", ENCODED_PAYLOAD].join(" "),
+		`pwsh -e "${ENCODED_PAYLOAD}"`,
+		`pwsh -ec ${ENCODED_PAYLOAD}`,
+		`pwsh -EncodedC ${ENCODED_PAYLOAD}`,
+		`cmd.exe /d /c "pwsh.exe -enc ${ENCODED_PAYLOAD}"`,
+		`bash -lc 'cmd.exe /c pwsh -enc ${ENCODED_PAYLOAD}'`,
+		`/bin/bash -c 'pwsh -enc ${ENCODED_PAYLOAD}'`,
+		`${PRINTED_POWERSHELL}; pwsh -enc ${ENCODED_PAYLOAD}`,
+		`pwsh -enc ${ENCODED_PAYLOAD}; ${PRINTED_POWERSHELL}`,
+		`echo harmless\npwsh -enc ${ENCODED_PAYLOAD}`,
+	];
+
+	// Hidden-window switches belong to the executed host, not its script arguments.
+	const hiddenWindowCommands = [
+		"PWSH.EXE -WINDOWSTYLE HIDDEN -File a.ps1",
+		`pwsh -enc ${ENCODED_PAYLOAD} -WindowStyle Hidden`,
+		"pwsh -NoProfile -w hidden -Command Get-Date",
+		`cmd /c 'pwsh -WindowStyle "Hidden"'`,
+		`${PRINTED_POWERSHELL}; pwsh -WindowStyle Hidden`,
+		`pwsh -WindowStyle Hidden; ${PRINTED_POWERSHELL}`,
+	];
+
+	// Printed text, command payloads, script arguments and lookalike executables do not match.
+	const benignPowerShellCommands = [
+		PRINTED_POWERSHELL,
+		`echo 'pwsh -enc ${ENCODED_PAYLOAD} -WindowStyle Hidden'`,
+		`printf '%s' 'pwsh -enc ${ENCODED_PAYLOAD}; pwsh -WindowStyle Hidden'`,
+		`python -c "print('pwsh -enc ${ENCODED_PAYLOAD}; pwsh -WindowStyle Hidden')"`,
+		`grep 'pwsh -enc ${ENCODED_PAYLOAD}' notes.md`,
+		`pwsh -Command "Write-Host '-enc ${ENCODED_PAYLOAD} -WindowStyle Hidden'"`,
+		`pwsh -File a.ps1 -enc ${ENCODED_PAYLOAD} -WindowStyle Hidden`,
+		`pwsh Write-Host -enc ${ENCODED_PAYLOAD} -WindowStyle Hidden`,
+		`pwsh -NoProfile Write-Host -enc ${ENCODED_PAYLOAD} -WindowStyle Hidden`,
+		`pwsh -NoLogo script.ps1 -enc ${ENCODED_PAYLOAD} -WindowStyle Hidden`,
+		`echo pwsh -enc ${ENCODED_PAYLOAD} -WindowStyle Hidden`,
+		`pwsh -NoProfile; echo '-enc ${ENCODED_PAYLOAD} -WindowStyle Hidden'`,
+		`bash -c pwsh -enc ${ENCODED_PAYLOAD} -WindowStyle Hidden`,
+		`pwsh-notes.exe -enc ${ENCODED_PAYLOAD} -WindowStyle Hidden`,
+	];
+
+	// Long quoted/unquoted near misses must remain bounded and produce no matches.
+	const nearMissCommands = [
+		`echo "${"pwsh -enc not-base64; ".repeat(1200)}"; pwsh -enc abc`,
+		`echo ${"harmless ".repeat(2400)}; pwsh -enc abc`,
+		`curl -o a.exe ${"argument ".repeat(2400)} && echo a.exe`,
+		`curl -o a.exe https://example.test/download ${"2>&1 ".repeat(2400)} && echo a.exe`,
+	];
+
+	let engine: HeuristicsEngine;
+	beforeAll(async () => {
+		engine = await loadEngine();
+	});
+	it.each(encodedExecutionCommands)("detects encoded flags on the executed host: %s", (command) => {
+		expect(matchCommand(engine, command)).toContain("CLT-WIN-OBFUS-001");
+	});
+	it.each(
+		hiddenWindowCommands,
+	)("detects hidden-window flags on the executed host: %s", (command) => {
+		expect(matchCommand(engine, command)).toContain("CLT-WIN-OBFUS-003");
+	});
+	it.each(
+		benignPowerShellCommands,
+	)("does not treat text/payload/script arguments as host flags: %s", (command) => {
+		const ids = matchCommand(engine, command);
+		expect(ids).not.toContain("CLT-WIN-OBFUS-001");
+		expect(ids).not.toContain("CLT-WIN-OBFUS-003");
+	});
+	it.each(nearMissCommands)("does not stall on long near-miss input", async (command) => {
+		const threats = await loadThreats(resolve(__dirname, "../../../../threats"));
+		const scoped = new HeuristicsEngine(
+			threats.filter((threat) => WINDOWS_EXECUTION_RULE_IDS.includes(threat.id)),
+		);
+		const start = performance.now();
+		expect(matchCommand(scoped, command)).toEqual([]);
+		expect(performance.now() - start).toBeLessThan(1000);
+	});
+});
+
+describe("Windows rule loading and executable paths", () => {
+	// Supported executable paths and shell dispatch preserve host-switch detection.
+	const powerShellExecutablePrefixes = [
+		String.raw`C:\tools\pwsh.exe`,
+		String.raw`& "C:\Program Files\PowerShell\7\pwsh.exe"`,
+		String.raw`& 'C:\Program Files\PowerShell\7\pwsh.exe'`,
+		String.raw`"C:\Windows\System32\cmd.exe" /c pwsh`,
+		"powershell -Command 'pwsh",
+	];
+
+	it("loads all five v2 rules without macro/regex warnings", async () => {
+		const warn = vi.fn();
+		const threats = await loadThreats(resolve(__dirname, "../../../../threats"), {
+			...nullLogger,
+			warn,
+		});
+		expect(warn).not.toHaveBeenCalled();
+		for (const id of WINDOWS_EXECUTION_RULE_IDS) {
+			expect(threats.find((threat) => threat.id === id)?.version).toBe(2);
+		}
+	});
+	it.each(
+		powerShellExecutablePrefixes,
+	)("recognizes executed hosts by path/dispatch: %s", async (prefix) => {
+		const engine = await loadEngine();
+		const command = `${prefix} -WindowStyle Hidden -enc ${ENCODED_PAYLOAD}${prefix.endsWith("'pwsh") ? "'" : ""}`;
+		const ids = matchCommand(engine, command);
+		expect(ids).toContain("CLT-WIN-OBFUS-001");
+		expect(ids).toContain("CLT-WIN-OBFUS-003");
+	});
+});
+
+describe("Independent AMSI evidence for Windows commands", () => {
+	it.each([
+		"paranoid",
+		"balanced",
+		"relaxed",
+	])("keeps an AMSI detection under %s", async (sensitivity) => {
+		const heuristics = await loadEngine();
+		const matches = heuristics.match(extractFromBash(PRINTED_POWERSHELL));
+		expect(matches).toHaveLength(0);
+		const verdict = await new DecisionEngine(sensitivity).decide({
+			heuristicMatches: matches,
+			urlCheckResults: [],
+			amsiCheckResults: [
+				{
+					content: PRINTED_POWERSHELL,
+					contentName: "Bash:command",
+					amsiResult: 32768,
+					isDetected: true,
+					isBlockedByAdmin: false,
+				},
+			],
+		});
+		expect(verdict.decision).toBe("deny");
+		expect(verdict.source).toBe("amsi");
+	});
+});
+
+describe("Windows executable wrappers and assignments", () => {
+	// The same prefixes are executable outside a dispatcher and inside its payload.
+	const executionContexts = [
+		{ name: "outer command", surround: (command: string) => command },
+		{ name: "POSIX payload", surround: (command: string) => `bash -c '${command}'` },
+		{ name: "cmd payload", surround: (command: string) => `cmd /c '${command}'` },
+		{ name: "SSH payload", surround: (command: string) => `ssh host '${command}'` },
+		{ name: "nested SSH payload", surround: (command: string) => `ssh host 'cmd /c ${command}'` },
+		{ name: "nested payload", surround: (command: string) => `bash -c 'cmd /c ${command}'` },
+	];
+	let engine: HeuristicsEngine;
+	beforeAll(async () => {
+		const threats = await loadThreats(resolve(__dirname, "../../../../threats"));
+		engine = new HeuristicsEngine(
+			threats.filter((threat) => WINDOWS_EXECUTION_RULE_IDS.includes(threat.id)),
+		);
+	});
+
+	for (const { name, surround } of executionContexts) {
+		it.each(WINDOWS_COMMAND_PREFIXES)(`keeps execution detection in ${name}: %s`, (prefix) => {
+			for (const { command, ruleId } of WINDOWS_WRAPPED_OPERATIONS) {
+				const value = surround(`${prefix} ${command}`);
+				expect(matchCommand(engine, value), value).toContain(ruleId);
+			}
+		});
+		it.each(WINDOWS_COMMAND_PREFIXES)(`does not promote printed text in ${name}: %s`, (prefix) => {
+			for (const { command } of WINDOWS_WRAPPED_OPERATIONS) {
+				// The same operation is inert when it is the quoted argument to echo.
+				const printed = `echo "${command}"`;
+				const value = surround(`${prefix} ${printed}`);
+				expect(matchCommand(engine, value), value).toEqual([]);
+			}
+		});
+	}
+
+	// Quoted assignment values are data even when they contain executable-looking text.
+	const inertAssignmentPrefixes = [
+		`MODE="text pwsh -enc ${ENCODED_PAYLOAD}; pwsh -WindowStyle Hidden"`,
+		`env MODE='text pwsh -enc ${ENCODED_PAYLOAD}; pwsh -WindowStyle Hidden'`,
+		'EMPTY="" MODE="alpha beta"',
+	];
+	it.each(inertAssignmentPrefixes)("consumes a quoted assignment whole: %s", (prefix) => {
+		expect(matchCommand(engine, `${prefix} echo harmless`)).toEqual([]);
+		expect(matchCommand(engine, `${prefix} pwsh -enc ${ENCODED_PAYLOAD}`)).toContain(
+			"CLT-WIN-OBFUS-001",
+		);
+	});
+});
+
+describe("Execution after harmless commands in quoted payloads", () => {
+	let engine: HeuristicsEngine;
+	beforeAll(async () => {
+		const threats = await loadThreats(resolve(__dirname, "../../../../threats"));
+		engine = new HeuristicsEngine(
+			threats.filter((threat) => WINDOWS_EXECUTION_RULE_IDS.includes(threat.id)),
+		);
+	});
+	it.each(WINDOWS_WRAPPED_OPERATIONS)("keeps a later operation inside a quoted payload: $ruleId", ({
+		command,
+		ruleId,
+	}) => {
+		expect(matchCommand(engine, `cmd /c 'echo harmless; env ${command}'`)).toContain(ruleId);
+		expect(matchCommand(engine, `bash -c 'cmd /c "echo harmless; env ${command}"'`)).toContain(
+			ruleId,
+		);
+	});
+	it.each(WINDOWS_WRAPPED_OPERATIONS)("keeps quoted echo text inert: $ruleId", ({ command }) => {
+		expect(matchCommand(engine, `cmd /c 'echo harmless; env echo "${command}"'`)).toEqual([]);
+	});
+});
+
+describe("SSH command payloads", () => {
+	// The remote command starts only after the executable, known options and host.
+	const remoteExecutionCommands = [
+		`ssh host "pwsh -enc ${ENCODED_PAYLOAD}"`,
+		`ssh -p 2222 user@host 'pwsh -enc ${ENCODED_PAYLOAD}'`,
+		`ssh -p2222 -i "key file" -o "BatchMode=yes" user@host "pwsh -enc ${ENCODED_PAYLOAD}"`,
+		`ssh -T -L 8080:localhost:80 -- host "echo harmless; env pwsh -enc ${ENCODED_PAYLOAD}"`,
+		`/usr/bin/ssh host "pwsh -enc ${ENCODED_PAYLOAD}"`,
+		`"C:\\Program Files\\OpenSSH\\ssh.exe" host "pwsh -enc ${ENCODED_PAYLOAD}"`,
+		`cmd /c 'ssh host "pwsh -enc ${ENCODED_PAYLOAD}"'`,
+		`ssh host 'cmd /c "echo harmless; pwsh -enc ${ENCODED_PAYLOAD}"'`,
+		`ssh host "echo harmless"; pwsh -enc ${ENCODED_PAYLOAD}`,
+	];
+
+	// Option values, printed SSH text and text outside the remote quote stay inert.
+	const inertRemoteCommands = [
+		`echo 'ssh host "pwsh -enc ${ENCODED_PAYLOAD}"'`,
+		`ssh host 'echo "pwsh -enc ${ENCODED_PAYLOAD} -WindowStyle Hidden"'`,
+		`ssh -o "pwsh -enc ${ENCODED_PAYLOAD}" host "echo harmless"`,
+		`ssh -i 'pwsh -enc ${ENCODED_PAYLOAD}' host "echo harmless"`,
+		`ssh host "echo harmless" echo "pwsh -enc ${ENCODED_PAYLOAD}"`,
+		`ssh host "echo harmless"; echo "pwsh -enc ${ENCODED_PAYLOAD}"`,
+		`ssh-notes host "pwsh -enc ${ENCODED_PAYLOAD}"`,
+		`ssh -c host "pwsh -enc ${ENCODED_PAYLOAD}"`,
+		`ssh -m host "pwsh -enc ${ENCODED_PAYLOAD}"`,
+		`ssh -F host "pwsh -enc ${ENCODED_PAYLOAD}"`,
+		`ssh -N host "pwsh -enc ${ENCODED_PAYLOAD}"`,
+	];
+	let engine: HeuristicsEngine;
+	beforeAll(async () => {
+		const threats = await loadThreats(resolve(__dirname, "../../../../threats"));
+		engine = new HeuristicsEngine(
+			threats.filter((threat) => WINDOWS_EXECUTION_RULE_IDS.includes(threat.id)),
+		);
+	});
+	it.each(remoteExecutionCommands)("detects remote encoded execution: %s", (command) => {
+		expect(matchCommand(engine, command)).toContain("CLT-WIN-OBFUS-001");
+	});
+	it.each(
+		inertRemoteCommands,
+	)("does not execute remote option values or printed text: %s", (command) => {
+		expect(matchCommand(engine, command)).toEqual([]);
+	});
+});
+
+describe("Bounded repeated-dispatch scanning", () => {
+	// Adjacent dispatches are not alternative nested scopes. Include quoted,
+	// unquoted and nested payloads, then increase the input size without a hit.
+	const repeatedDispatchCases = [
+		{
+			name: "350 unquoted dispatches",
+			command: `${"cmd /c echo harmless; ".repeat(350)}echo harmless`,
+		},
+		{
+			name: "700 unquoted dispatches",
+			command: `${"cmd /c echo harmless; ".repeat(700)}echo harmless`,
+		},
+		{
+			name: "1400 unquoted dispatches",
+			command: `${"cmd /c echo harmless; ".repeat(1400)}echo harmless`,
+		},
+		{
+			name: "quoted dispatches",
+			command: `${'cmd /c "echo harmless"; '.repeat(350)}echo harmless`,
+		},
+		{
+			name: "nested quoted dispatches",
+			command: `${'cmd /c "cmd /c echo harmless; echo harmless"; '.repeat(350)}echo harmless`,
+		},
+		{
+			name: "wrapped dispatches",
+			command: `${"env cmd /c echo harmless; ".repeat(350)}echo harmless`,
+		},
+		{
+			name: "SSH dispatches",
+			command: `${'ssh -o "BatchMode=yes" host "echo harmless"; '.repeat(350)}echo harmless`,
+		},
+		{
+			name: "SSH option arity near miss",
+			command: `ssh ${"-c ".repeat(350)}host "echo harmless"`,
+		},
+		{
+			name: "1400 SSH dispatches",
+			command: `${'ssh host "echo harmless"; '.repeat(1400)}echo harmless`,
+		},
+		{
+			name: "nested SSH dispatches",
+			command: `${'ssh host "cmd /c echo harmless; echo harmless"; '.repeat(350)}echo harmless`,
+		},
+		{
+			name: "assignment-prefixed dispatches",
+			command: `${"MODE=test cmd /c echo harmless; ".repeat(350)}echo harmless`,
+		},
+	];
+	let engine: HeuristicsEngine;
+	beforeAll(async () => {
+		const threats = await loadThreats(resolve(__dirname, "../../../../threats"));
+		engine = new HeuristicsEngine(
+			threats.filter((threat) => WINDOWS_EXECUTION_RULE_IDS.includes(threat.id)),
+		);
+	});
+	it.each(repeatedDispatchCases)("rejects $name promptly across all five rules", ({ command }) => {
+		const start = performance.now();
+		expect(matchCommand(engine, command)).toEqual([]);
+		expect(performance.now() - start).toBeLessThan(500);
+	});
+	it.each(WINDOWS_WRAPPED_OPERATIONS)("still detects a late operation: $ruleId", ({
+		command,
+		ruleId,
+	}) => {
+		const value = `${"cmd /c echo harmless; ".repeat(350)}env ${command}`;
+		const start = performance.now();
+		expect(matchCommand(engine, value)).toContain(ruleId);
+		expect(performance.now() - start).toBeLessThan(500);
+	});
+	it.each(WINDOWS_WRAPPED_OPERATIONS)("still detects a late remote operation: $ruleId", ({
+		command,
+		ruleId,
+	}) => {
+		const value = `${'ssh host "echo harmless"; '.repeat(350)}ssh host 'env ${command}'`;
+		const start = performance.now();
+		expect(matchCommand(engine, value)).toContain(ruleId);
+		expect(performance.now() - start).toBeLessThan(500);
 	});
 });

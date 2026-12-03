@@ -4,12 +4,13 @@
 
 # PowerShell -EncodedCommand
 - id: "CLT-WIN-OBFUS-001"
-  version: 1
+  version: 2
   detection_name: "CMD:SageWindowsObfuscation-A [Heur]"
   category: tool
   severity: critical
   confidence: 0.95
-  pattern: "-[Ee]nc(oded[Cc]ommand)?\\s+[A-Za-z0-9+/=]{20,}"
+  pattern: "{{WIN_CMD_POS}}{{WIN_PS_HOST}}{{WIN_PS_FLAGS}}[ \\t]+-(?:e|ec|enc|enco|encod|encode|encoded|encodedc|encodedco|encodedcom|encodedcomm|encodedcomma|encodedcomman|encodedcommand)[ \\t]+(?:\"[A-Za-z0-9+/=]{20,}\"|'[A-Za-z0-9+/=]{20,}'|[A-Za-z0-9+/=]{20,})(?=[ \\t\\r\\n;&|)\"']|$)"
+  case_insensitive: true
   match_on: command
   title: "PowerShell -EncodedCommand with base64 payload"
   expires_at: null
@@ -32,12 +33,13 @@
 
 # Hidden PowerShell window
 - id: "CLT-WIN-OBFUS-003"
-  version: 1
+  version: 2
   detection_name: "CMD:SageWindowsObfuscation-C [Heur]"
   category: tool
   severity: warning
   confidence: 0.60
-  pattern: "-[Ww]indow[Ss]tyle\\s+[Hh]idden"
+  pattern: "{{WIN_CMD_POS}}{{WIN_PS_HOST}}{{WIN_PS_FLAGS}}[ \\t]+-(?:w|wi|win|wind|windo|window|windows|windowst|windowsty|windowstyl|windowstyle)[ \\t]+(?:\"Hidden\"|'Hidden'|Hidden)(?=[ \\t\\r\\n;&|)\"']|$)"
+  case_insensitive: true
   match_on: command
   title: "Hidden PowerShell window"
   expires_at: null

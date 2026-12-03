@@ -442,13 +442,16 @@
 
 # --- Deletion of .git directory ---
 - id: "CLT-CMD-029"
-  version: 1
+  version: 2
   detection_name: "CMD:SageCommand-AC [Heur]"
   category: tool
   severity: warning
   confidence: 0.60
   # {{CMD_POS}} + {{NOT_FILENAME}}, same shape as CLT-SELF-001.
-  pattern: "{{CMD_POS}}(rm|del|rmdir|rd|Remove-Item|unlink){{NOT_FILENAME}}.*(\\s|[\\\\/])\\.git(\\s|[\\\\/]|$)"
+  # Accept redundant separators/dot segments before the target.
+  # Treat extensionless name globs as risky: they may select core metadata.
+  # Named checkpoints and extension-qualified cleanup globs stay outside this rule.
+  pattern: "{{CMD_POS}}(rm|del|rmdir|rd|Remove-Item|unlink){{NOT_FILENAME}}.*(?<=[\\\\/\\s\"'<>`])\\.git(?:[\\\\/]+(?:\\.[\\\\/]+)*(?:\\.|(?:HEAD|config|index|packed-refs|objects|refs|hooks|logs|modules|worktrees|[\\w-]*[?*\\[][\\w!?*\\[\\]-]*)(?:[\\\\/][^\\s\"';&|)<>`]*)?)?)?(?=[\\s\"';&|)<>`]|$)"
   case_insensitive: true
   match_on: command
   title: "Deletion of .git directory"

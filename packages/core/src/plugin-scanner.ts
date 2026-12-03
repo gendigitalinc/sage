@@ -27,6 +27,11 @@ import { FileCheckClient } from "./clients/file-check.js";
 import { SkillCheckClient } from "./clients/skill-check.js";
 import { UrlCheckClient } from "./clients/url-check.js";
 import { getClaudeConfigDir } from "./config.js";
+import {
+	amsiDetectionName,
+	amsiReportingData,
+	formatReportingDetectionName,
+} from "./detection-names.js";
 import { extractUrls } from "./extractors.js";
 import { getFileContent, getFileContentRaw, getFileContentSync } from "./file-utils.js";
 import { computeSkillIdsForRoot, isContained, SKIP_DIRS } from "./skill-id.js";
@@ -300,6 +305,16 @@ export async function scanPlugin(
 						severity: "critical",
 						artifact: content.slice(0, 200),
 						sourceFile: relative(plugin.installPath, filePath),
+						// Reporting detection name (canonical label + engine metadata),
+						// so FP reports can rebuild the amsi_checks signal without re-scanning.
+						detectionNames: [
+							formatReportingDetectionName(
+								amsiDetectionName(amsiResult.amsiResult),
+								"amsi",
+								amsiReportingData(amsiResult.amsiResult),
+							),
+						],
+						amsiResult: amsiResult.amsiResult,
 					});
 				}
 			} catch {
@@ -338,8 +353,18 @@ export async function scanPlugin(
 									threatId: "URL_CHECK",
 									title: `Malicious URL (${findingDetails})`,
 									severity: "critical",
-									artifact: ur.url.slice(0, 200),
+									// The full URL is the canonical reporting evidence (backend
+									// lookup key and FP-report url_checks signal). Display surfaces
+									// truncate on their own; storing a truncated copy here would
+									// report a different URL than the one that was checked and
+									// collapse distinct long URLs sharing a prefix.
+									artifact: ur.url,
 									sourceFile: "URL check",
+									// Full pipe-separated detection names from the URL reputation
+									// service — the primary backend lookup key. Previously shown in
+									// the banner title but discarded before logging, so FP reports
+									// had no lookup key.
+									...(ur.detections.length > 0 ? { detectionNames: ur.detections } : {}),
 								});
 							}
 						}
@@ -366,6 +391,8 @@ export async function scanPlugin(
 										severity: "critical",
 										artifact: fr.sha256,
 										sourceFile: relative(plugin.installPath, filePath),
+										// File reputation detection names — the backend lookup key.
+										...(fr.detectionNames.length > 0 ? { detectionNames: fr.detectionNames } : {}),
 									});
 								}
 							}

@@ -22155,7 +22155,7 @@ init_file_utils();
 var import_meta = {};
 function resolveVersion() {
   if (true)
-    return "0.15.0";
+    return "0.16.0";
   try {
     const pkgPath = (0, import_node_path5.join)((0, import_node_path5.dirname)((0, import_node_url.fileURLToPath)(import_meta.url)), "..", "package.json");
     const pkg = JSON.parse(getFileContentSync(pkgPath));
@@ -36610,6 +36610,127 @@ async function cachedSkillVerdictEntries(config2, logger2) {
 function getConversationId(entry) {
   return asString2(entry.conversation_id) ?? asString2(entry.session_id);
 }
+function pluginFindingSignals(finding, pluginKey) {
+  const threatId = asString2(finding.threat_id) ?? "";
+  const artifact = asString2(finding.artifact);
+  if (!artifact)
+    return void 0;
+  const detectionNames = Array.isArray(finding.detection_names) ? finding.detection_names.filter((name) => typeof name === "string" && name.length > 0) : [];
+  if (threatId === "URL_CHECK") {
+    const names = detectionNames.length > 0 ? detectionNames : ["URL_CHECK"];
+    return { url_checks: names.map((name) => ({ detection_name: name, url: artifact })) };
+  }
+  if (threatId === "FILE_CHECK") {
+    const names = detectionNames.length > 0 ? detectionNames : ["FILE_CHECK"];
+    return { file_checks: names.map((name) => ({ detection_name: name, file_sha256: artifact })) };
+  }
+  if (threatId === "AMSI_SCAN") {
+    const contentName = asString2(finding.source_file);
+    if (!contentName)
+      return void 0;
+    const amsiResult = typeof finding.amsi_result === "number" ? Math.trunc(finding.amsi_result) : parseLegacyAmsiResult(asString2(finding.title));
+    if (amsiResult === void 0)
+      return void 0;
+    const detectionName = detectionNames[0] ?? formatReportingDetectionName(amsiDetectionName(amsiResult), "amsi", amsiReportingData(amsiResult));
+    return {
+      amsi_checks: [
+        {
+          detection_name: detectionName,
+          // Plugin-qualified scan target, matching what the scanner passed to
+          // the AMSI engine.
+          content_name: `${pluginKey}/${contentName}`,
+          amsi_result: amsiResult,
+          // The stored artifact is the scanner's capped content snippet — the
+          // only sample evidence an AMSI report carries (the synthesized name
+          // alone cannot identify the scanned content).
+          // Home-path scrubbed like runtime AMSI signals (buildAmsiSignal): plugin
+          // file content may embed absolute paths, and the backend must never
+          // receive the user's home directory.
+          ...artifact ? { content_snippet: scrubHomePath(artifact) } : {}
+        }
+      ]
+    };
+  }
+  return void 0;
+}
+function parseLegacyAmsiResult(title) {
+  const match = /result=(\d+)/.exec(title ?? "");
+  if (!match)
+    return void 0;
+  const parsed = Number.parseInt(match[1] ?? "", 10);
+  return Number.isFinite(parsed) && parsed >= 0 ? parsed : void 0;
+}
+function pluginFindingIdentityKey(finding) {
+  const base = `${finding.plugin_key}|${finding.threat_id}|${finding.artifact}`;
+  if (finding.threat_id !== "AMSI_SCAN")
+    return base;
+  return `${base}|${asString2(finding.source_file) ?? ""}`;
+}
+function flattenPluginScanFindings(entries) {
+  const flattened = [];
+  for (const raw of entries) {
+    if (!raw || typeof raw !== "object" || Array.isArray(raw))
+      continue;
+    const entry = raw;
+    if (entry.type !== "plugin_scan")
+      continue;
+    const pluginKey = asString2(entry.plugin_key);
+    if (!pluginKey)
+      continue;
+    const findings = Array.isArray(entry.findings) ? entry.findings : [];
+    for (const rawFinding of findings) {
+      if (!rawFinding || typeof rawFinding !== "object" || Array.isArray(rawFinding))
+        continue;
+      const finding = rawFinding;
+      const signals = pluginFindingSignals(finding, pluginKey);
+      if (!signals)
+        continue;
+      const threatId = asString2(finding.threat_id) ?? "";
+      const artifact = asString2(finding.artifact) ?? "";
+      const identityKey = pluginFindingIdentityKey({
+        plugin_key: pluginKey,
+        threat_id: threatId,
+        artifact,
+        source_file: finding.source_file
+      });
+      flattened.push({
+        type: "plugin_scan",
+        entry_id: asString2(finding.entry_id) ?? (0, import_node_crypto9.createHash)("sha256").update(identityKey).digest("hex"),
+        timestamp: entry.timestamp,
+        agent_runtime: entry.agent_runtime,
+        plugin_key: pluginKey,
+        plugin_version: entry.plugin_version,
+        threat_id: threatId,
+        artifact,
+        severity: finding.severity,
+        source_file: finding.source_file,
+        signals
+      });
+    }
+  }
+  return flattened;
+}
+function dedupePluginScanFindings(findings) {
+  const latest = /* @__PURE__ */ new Map();
+  for (const finding of findings) {
+    const key = pluginFindingIdentityKey(finding);
+    const current = latest.get(key);
+    if (current && getEntryTimestamp(current) > getEntryTimestamp(finding))
+      continue;
+    latest.set(key, finding);
+  }
+  return [...latest.values()];
+}
+function dedupePluginFindingsById(findings) {
+  const latest = /* @__PURE__ */ new Map();
+  for (const finding of findings) {
+    const current = latest.get(finding.entry_id);
+    if (current && getEntryTimestamp(current) > getEntryTimestamp(finding))
+      continue;
+    latest.set(finding.entry_id, finding);
+  }
+  return [...latest.values()];
+}
 function getEntryId(entry) {
   return asString2(entry.entry_id);
 }
@@ -36623,6 +36744,40 @@ function asHookType(value) {
     return s;
   }
   return void 0;
+}
+function derivedNonRuntimeVerdict(value) {
+  return value.trim().toUpperCase() === "CRITICAL" ? "deny" : "ask";
+}
+function reportEntryShape(e) {
+  if (isReportableSkillVerdictEntry(e)) {
+    return {
+      toolType: "Skill",
+      verdict: derivedNonRuntimeVerdict(asString2(e.verdict) ?? ""),
+      userAction: "blocked",
+      hookType: "SessionStart"
+    };
+  }
+  if (e.type === "plugin_scan") {
+    const pluginScan = e;
+    return {
+      toolType: "Plugin",
+      // Session-start findings never block — they surface as a warning banner —
+      // so the derived verdict mirrors the skill mapping for uniform
+      // deny/ask handling downstream.
+      verdict: derivedNonRuntimeVerdict(asString2(pluginScan.severity) ?? ""),
+      userAction: "blocked",
+      hookType: "SessionStart"
+    };
+  }
+  const runtimeEntry = e;
+  const verdict = asString2(runtimeEntry.verdict) ?? "deny";
+  return {
+    runtimeEntry,
+    toolType: asString2(runtimeEntry.tool_name) ?? "Unknown",
+    verdict,
+    userAction: verdict === "allow" || runtimeEntry.user_override === true ? "allowed" : "blocked",
+    hookType: asHookType(runtimeEntry.hook_type) ?? "PreToolUse"
+  };
 }
 async function postMultipart(endpoint, payload, timeoutSeconds) {
   const timeoutMs = Math.max(1, Math.floor(timeoutSeconds * 1e3));
@@ -36656,6 +36811,7 @@ function parseRuntimeAuditSignals(raw, options = {}) {
   if (!raw || typeof raw !== "object" || Array.isArray(raw))
     return {};
   const includePiContentSnippet = options.includePiContentSnippet ?? true;
+  const includeAmsiContentSnippet = options.includeAmsiContentSnippet ?? true;
   const obj = raw;
   const heuristicsRaw = obj.heuristics;
   const urlChecksRaw = obj.url_checks;
@@ -36743,7 +36899,7 @@ function parseRuntimeAuditSignals(raw, options = {}) {
       detection_name,
       content_name,
       amsi_result,
-      ...content_snippet ? { content_snippet } : {}
+      ...content_snippet && includeAmsiContentSnippet ? { content_snippet } : {}
     };
   }).filter(Boolean) : void 0;
   return {
@@ -36761,7 +36917,7 @@ function registerFalsePositiveTools(server, opts) {
   const branding = opts.branding ?? defaultBranding;
   server.registerTool("sage_list_audit_entries", {
     title: `${branding.name}: List Audit Entries`,
-    description: `List recent ${branding.name} runtime and Skill Analyzer audit entries. Runtime entries are optionally scoped to a conversation id; skill entries are global because analysis can finish outside the originating conversation. Useful for selecting entry_ids to report as false positives.`,
+    description: `List recent ${branding.name} runtime, Skill Analyzer, and plugin-scan audit entries. Runtime entries are optionally scoped to a conversation id; skill and plugin-scan entries are global. Plugin-scan findings come from the session-start scan of installed plugins/extensions. Useful for selecting entry_ids to report as false positives.`,
     inputSchema: ListInputSchema
   }, async ({ conversation_id, limit }) => {
     const complete2 = (result, data = {}) => {
@@ -36784,16 +36940,14 @@ function registerFalsePositiveTools(server, opts) {
       const runtime = entries.filter(isRuntimeVerdictEntry);
       const cachedSkills = await cachedSkillVerdictEntries(config2, logger2);
       const skills = latestReportableSkillVerdicts([...entries, ...cachedSkills], skillCacheTtlMs(config2));
+      const pluginFindings = dedupePluginScanFindings(flattenPluginScanFindings(entries));
       const inferredConversationId = conversation_id ?? getConversationId(runtime.slice().reverse().find((e) => !!getConversationId(e)) ?? {});
-      if (!inferredConversationId && skills.length === 0) {
+      if (!inferredConversationId && skills.length === 0 && pluginFindings.length === 0) {
         complete2("skipped", { skippedReason: "no_reportable_entries", entriesReturned: 0 });
-        return textResult("No reportable runtime or skill verdict entries found.", true);
+        return textResult("No reportable runtime, skill, or plugin-scan entries found.", true);
       }
       const filteredRuntime = inferredConversationId ? runtime.filter((e) => getConversationId(e) === inferredConversationId) : [];
-      const selected = [
-        ...filteredRuntime,
-        ...skills
-      ].sort((a, b) => getEntryTimestamp(a) - getEntryTimestamp(b)).slice(-outputLimit);
+      const selected = [...filteredRuntime, ...skills, ...pluginFindings].sort((a, b) => getEntryTimestamp(a) - getEntryTimestamp(b)).slice(-outputLimit);
       const out = selected.map((entry) => {
         if (isReportableSkillVerdictEntry(entry)) {
           const skillId = entry.skill_id;
@@ -36809,6 +36963,32 @@ function registerFalsePositiveTools(server, opts) {
             status: asString2(entry.status),
             analyzer_verdict: analyzerVerdict,
             signals: signal ? { skill_checks: [signal] } : {}
+          };
+        }
+        if (entry.type === "plugin_scan") {
+          const pluginEntry = entry;
+          return {
+            type: "plugin_scan",
+            entry_id: getEntryId(pluginEntry),
+            timestamp: asString2(pluginEntry.timestamp),
+            agent_runtime: asString2(pluginEntry.agent_runtime),
+            plugin_key: pluginEntry.plugin_key,
+            plugin_version: asString2(pluginEntry.plugin_version),
+            threat_id: pluginEntry.threat_id,
+            // AMSI artifacts are untrusted scanned content (potentially
+            // attacker-controlled) — never expose them in model-visible
+            // responses; they are retained only in backend submissions.
+            ...pluginEntry.threat_id === "AMSI_SCAN" ? {} : { artifact: pluginEntry.artifact },
+            severity: asString2(pluginEntry.severity),
+            // Session-start findings never block; they surface as a warning.
+            // Derived verdict mirrors the skill-verdict mapping so callers can
+            // treat deny/ask uniformly.
+            verdict: derivedNonRuntimeVerdict(asString2(pluginEntry.severity) ?? ""),
+            source: asString2(pluginEntry.source_file),
+            signals: parseRuntimeAuditSignals(pluginEntry.signals, {
+              includePiContentSnippet: false,
+              includeAmsiContentSnippet: false
+            })
           };
         }
         const runtimeEntry = entry;
@@ -36827,7 +37007,8 @@ function registerFalsePositiveTools(server, opts) {
           // PI snippets are untrusted fetched content. Exclude their raw
           // text from this model-visible response.
           signals: parseRuntimeAuditSignals(runtimeEntry.signals, {
-            includePiContentSnippet: false
+            includePiContentSnippet: false,
+            includeAmsiContentSnippet: false
           }),
           content: readContent(runtimeEntry)
         };
@@ -36848,11 +37029,11 @@ function registerFalsePositiveTools(server, opts) {
   });
   server.registerTool("sage_report_false_positive", {
     title: `${branding.name}: Report False Positive`,
-    description: `Report ${branding.name} runtime or Skill Analyzer audit entries as false positives to the backend. Runtime entries are scoped to the current conversation; skill entries require explicit entry_ids.
+    description: `Report ${branding.name} runtime, Skill Analyzer, or plugin-scan audit entries as false positives to the backend. Runtime entries are scoped to the current conversation; skill and plugin-scan entries require explicit entry_ids.
 
 USAGE \u2014 IMPORTANT:
-1. ALWAYS call \`sage_list_audit_entries\` FIRST to inspect the audit log and locate the specific runtime or skill verdict the user considers a false positive.
-2. ALWAYS pass the \`entry_ids\` parameter with just the relevant entry id(s); it is required for skill verdicts. Up to ${MAX_EXPLICIT_ENTRIES} entry_ids may be reported per call.
+1. ALWAYS call \`sage_list_audit_entries\` FIRST to inspect the audit log and locate the specific runtime, skill, or plugin-scan verdict the user considers a false positive.
+2. ALWAYS pass the \`entry_ids\` parameter with just the relevant entry id(s); it is required for skill and plugin-scan entries. Up to ${MAX_EXPLICIT_ENTRIES} entry_ids may be reported per call.
 3. Only when entry_id discovery is impossible should \`entry_ids\` be omitted; in that fallback at most ${MAX_IMPLICIT_ENTRIES} most recent deny/ask entries for the conversation are submitted, which may include irrelevant verdicts and floods the backend with noise.`,
     inputSchema: ReportInputSchema
   }, async ({ conversation_id, description, reasoning, agent_runtime_version, entry_ids, dry_run }) => {
@@ -36880,6 +37061,7 @@ USAGE \u2014 IMPORTANT:
       const runtime = entries.filter(isRuntimeVerdictEntry);
       const cachedSkills = await cachedSkillVerdictEntries(config2, logger2);
       const skills = latestReportableSkillVerdicts([...entries, ...cachedSkills], skillCacheTtlMs(config2));
+      const pluginFindings = dedupePluginFindingsById(flattenPluginScanFindings(entries));
       const inferredConversationId = conversation_id ?? getConversationId(runtime.slice().reverse().find((e) => !!getConversationId(e)) ?? {});
       let filtered;
       if (entry_ids && entry_ids.length > 0) {
@@ -36893,14 +37075,14 @@ USAGE \u2014 IMPORTANT:
         }
         const wanted = new Set(entry_ids);
         const scopedRuntime = inferredConversationId ? runtime.filter((e) => getConversationId(e) === inferredConversationId) : [];
-        filtered = [...scopedRuntime, ...skills].filter((e) => {
+        filtered = [...scopedRuntime, ...skills, ...pluginFindings].filter((e) => {
           const id = getEntryId(e);
           return id !== void 0 && wanted.has(id);
         });
       } else {
         if (!inferredConversationId) {
           complete2("skipped", { skippedReason: "no_runtime_entries", reportsCount: 0 });
-          return textResult("No runtime_verdict entries found. Skill verdicts must be reported with explicit entry_ids.", true);
+          return textResult("No runtime_verdict entries found. Skill verdicts and plugin-scan findings must be reported with explicit entry_ids.", true);
         }
         filtered = runtime.filter((e) => {
           if (getConversationId(e) !== inferredConversationId)
@@ -36946,18 +37128,15 @@ ${reasoning}`;
       const extendedInfo = await loadExtendedInfo(void 0, logger2).catch(() => null);
       const reports = filtered.map((e) => {
         const isSkill = isReportableSkillVerdictEntry(e);
-        const runtimeEntry = isSkill ? void 0 : e;
+        const shape = reportEntryShape(e);
+        const runtimeEntry = shape.runtimeEntry;
         const entry_id = getEntryId(e);
         const timestamp = asString2(e.timestamp) ?? (/* @__PURE__ */ new Date()).toISOString();
         const agent_runtime = asString2(e.agent_runtime) ?? "unknown";
         const analyzerVerdict = isSkill ? asString2(e.verdict)?.toUpperCase() : void 0;
-        const tool_type = isSkill ? "Skill" : asString2(runtimeEntry?.tool_name) ?? "Unknown";
-        const verdict = isSkill ? analyzerVerdict === "CRITICAL" ? "deny" : "ask" : asString2(e.verdict) ?? "deny";
-        const wasAllowed = !isSkill && (verdict === "allow" || runtimeEntry?.user_override === true);
-        const user_action = wasAllowed ? "allowed" : "blocked";
-        const hook_type = isSkill ? "SessionStart" : asHookType(runtimeEntry?.hook_type) ?? "PreToolUse";
         const signals = parseRuntimeAuditSignals(e.signals, {
-          includePiContentSnippet: !dry_run
+          includePiContentSnippet: !dry_run,
+          includeAmsiContentSnippet: !dry_run
         });
         const content = runtimeEntry ? readContent(runtimeEntry) : {};
         const contentSnippet = runtimeEntry ? readContentSnippet(runtimeEntry) : void 0;
@@ -36988,10 +37167,10 @@ ${reasoning}`;
             config: config2
           }),
           block_event: {
-            hook_type,
-            tool_type,
-            verdict,
-            user_action,
+            hook_type: shape.hookType,
+            tool_type: shape.toolType,
+            verdict: shape.verdict,
+            user_action: shape.userAction,
             timestamp,
             ...Object.keys(bestEffortSignals).length > 0 ? { signals: bestEffortSignals } : {},
             ...Object.keys(content).length > 0 ? { content } : {},
@@ -37854,7 +38033,7 @@ async function main() {
   const shutdown = registerProcessShutdown();
   const branding = resolveBranding(config2.brand_key, logger);
   const server = createSageMcpServer({
-    version: "0.15.0",
+    version: "0.16.0",
     logger,
     branding
   });
@@ -37876,7 +38055,7 @@ async function main() {
   await server.connect(transport);
   logger.debug("MCP server connected", {
     serverName: branding.name.toLowerCase(),
-    version: "0.15.0"
+    version: "0.16.0"
   });
 }
 main().catch(async (e) => {

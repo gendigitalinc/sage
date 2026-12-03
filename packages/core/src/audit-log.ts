@@ -139,6 +139,7 @@ export async function logPluginScan(
 	pluginKey: string,
 	pluginVersion: string,
 	findings: Record<string, unknown>[],
+	context: { agentRuntime?: string } = {},
 ): Promise<void> {
 	if (!config.enabled) return;
 
@@ -147,8 +148,13 @@ export async function logPluginScan(
 		timestamp: new Date().toISOString(),
 		plugin_key: pluginKey,
 		plugin_version: pluginVersion,
+		...(context.agentRuntime !== undefined ? { agent_runtime: context.agentRuntime } : {}),
 		findings_count: findings.length,
-		findings,
+		// Each finding gets its own entry_id so the FP tools can expose and
+		// report individual findings (e.g. one malicious URL among several)
+		// instead of only the whole scan. Additive change: readers tolerate
+		// unknown keys, so no AUDIT_LOG_SCHEMA_VERSION bump is needed.
+		findings: findings.map((finding) => ({ ...finding, entry_id: randomUUID() })),
 	};
 
 	try {

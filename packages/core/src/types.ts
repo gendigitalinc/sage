@@ -508,6 +508,16 @@ export interface PluginFinding {
 	artifact: string;
 	sourceFile: string;
 	recommendations?: string[];
+	/**
+	 * Reporting detection names backing this finding — the pipe-separated
+	 * names returned by the URL reputation service, the file reputation
+	 * names, or the derived AMSI label. Persisted so false-positive reports
+	 * can carry the backend lookup key that the session-start banner derives
+	 * but previously discarded.
+	 */
+	detectionNames?: string[];
+	/** Raw Win32 AMSI result for AMSI_SCAN findings; needed to rebuild the amsi_checks FP signal. */
+	amsiResult?: number;
 }
 
 export interface PluginScanResult {
@@ -537,6 +547,10 @@ export interface PluginFindingData {
 	artifact: string;
 	source_file: string;
 	recommendations?: string[];
+	/** snake_case mirror of {@link PluginFinding.detectionNames}. */
+	detection_names?: string[];
+	/** snake_case mirror of {@link PluginFinding.amsiResult}. */
+	amsi_result?: number;
 }
 
 export interface PluginScanCache {

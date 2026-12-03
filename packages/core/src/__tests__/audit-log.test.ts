@@ -514,6 +514,57 @@ describe("logPluginScan", () => {
 		expect(entry.plugin_key).toBe("my-plugin");
 		expect(entry.findings_count).toBe(1);
 	});
+
+	it("assigns each finding its own entry_id and stamps agent_runtime", async () => {
+		const dir = await makeTmpDir();
+		const config = makeConfig(dir);
+		await logPluginScan(
+			config,
+			"my-plugin",
+			"1.0.0",
+			[
+				{
+					threat_id: "URL_CHECK",
+					title: "Malicious URL (malware/misc)",
+					severity: "critical",
+					artifact: "https://dash.example.com/",
+					source_file: "URL check",
+					detection_names: ["URL:Mal|UR942379C20E8ADCB-0302|urdb"],
+				},
+				{
+					threat_id: "URL_CHECK",
+					title: "Malicious URL (malware/misc)",
+					severity: "critical",
+					artifact: "https://run.example.com/v1/serp",
+					source_file: "URL check",
+				},
+			],
+			{ agentRuntime: "cursor" },
+		);
+
+		const content = await readFile(config.path, "utf-8");
+		const entry = JSON.parse(content.trim());
+		expect(entry.agent_runtime).toBe("cursor");
+		expect(entry.findings).toHaveLength(2);
+		const ids = entry.findings.map((f: { entry_id?: string }) => f.entry_id);
+		expect(new Set(ids).size).toBe(2);
+		for (const id of ids) {
+			expect(id).toMatch(/^[0-9a-f-]{36}$/);
+		}
+		// Extra finding fields (detection_names) pass through untouched.
+		expect(entry.findings[0].detection_names).toEqual(["URL:Mal|UR942379C20E8ADCB-0302|urdb"]);
+		expect(entry.findings[1]).not.toHaveProperty("detection_names");
+	});
+
+	it("omits agent_runtime when not provided", async () => {
+		const dir = await makeTmpDir();
+		const config = makeConfig(dir);
+		await logPluginScan(config, "my-plugin", "1.0.0", [{ threat_id: "T1", title: "Bad" }]);
+
+		const content = await readFile(config.path, "utf-8");
+		const entry = JSON.parse(content.trim());
+		expect(entry).not.toHaveProperty("agent_runtime");
+	});
 });
 
 describe("audit log schema_version", () => {

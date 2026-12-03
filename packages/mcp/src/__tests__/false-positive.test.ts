@@ -159,6 +159,28 @@ vi.mock("@gendigital/sage-core", () => ({
 	loadExtendedInfo: mockLoadExtendedInfo,
 	mergeExtendedInfo: mergeExtendedInfoMock,
 	defaultBranding: { name: "Sage", short_name: "Sage", brand_key: undefined },
+	// Contract stand-ins for the detection-name helpers the FP tool imports.
+	// Mirrors of the real core implementations, faithful enough to assert on
+	// the canonical AMSI reporting names without hitting the real module.
+	amsiDetectionName: (result: number) =>
+		result >= 0x8000
+			? "Other:SageAmsiDetected-A [Heur]"
+			: result >= 0x4000
+				? "Other:SageAmsiBlockedByAdmin-A [Heur]"
+				: "Other:SageAmsiUnknown-A [Susp]",
+	amsiReportingData: (result: number) =>
+		`${result >= 0x8000 ? "AMSI_DETECTED" : result >= 0x4000 ? "AMSI_BLOCKED_BY_ADMIN" : "AMSI_UNKNOWN"}:${Math.trunc(result).toString(16)}`,
+	formatReportingDetectionName: (canonicalName: string, engine: string, optionalData = "") => {
+		const shorthands: Record<string, string> = {
+			heuristics: "sghe",
+			ml: "sgml",
+			package: "sgpk",
+			amsi: "sgam",
+			skill: "skan",
+		};
+		const shorthand = shorthands[engine] ?? engine;
+		return `${canonicalName}|${optionalData ? `${shorthand}:${optionalData}` : shorthand}|sage`;
+	},
 	buildSkillCheckSignal: (skillId: string, verdict: string, jobId?: string) => {
 		if (!/^[0-9a-f]{64}$/i.test(skillId)) return undefined;
 		const normalizedVerdict = verdict.toUpperCase();
@@ -205,6 +227,16 @@ vi.mock("@gendigital/sage-core", () => ({
 	resolveEndpoint: (path: string) =>
 		`https://sage-proxy.svc.avast.com${path.startsWith("/") ? path : `/${path}`}`,
 	resolvePath: (p: string) => p,
+	// Contract stand-in mirroring the real scrubber: leading home-directory
+	// prefix replaced with ~, everything else untouched.
+	scrubHomePath: (value: string) => {
+		const home = homedir().replace(/\\/g, "/").replace(/\/+$/, "");
+		const normalized = value.replace(/\\/g, "/");
+		if (!home) return value;
+		if (normalized === home) return "~";
+		if (normalized.startsWith(`${home}/`)) return `~/${normalized.slice(home.length + 1)}`;
+		return value;
+	},
 }));
 
 function makeLogger() {
@@ -613,7 +645,7 @@ describe("sage_report_false_positive", () => {
 
 		const res = await runListHandler();
 		expect(res.isError).toBe(true);
-		expect(res.content?.[0]?.text ?? "").toContain("No reportable runtime or skill verdict");
+		expect(res.content?.[0]?.text ?? "").toContain("No reportable runtime, skill, or plugin-scan");
 	});
 
 	it("lists and reports a current skill verdict from cache when its audit entry is unavailable", async () => {
@@ -738,7 +770,7 @@ describe("sage_report_false_positive", () => {
 
 		const res = await runListHandler();
 		expect(res.isError).toBe(true);
-		expect(res.content?.[0]?.text ?? "").toContain("No reportable runtime or skill verdict");
+		expect(res.content?.[0]?.text ?? "").toContain("No reportable runtime, skill, or plugin-scan");
 	});
 
 	it("lets a newer SAFE audit result suppress an older cached HIGH", async () => {
@@ -759,7 +791,7 @@ describe("sage_report_false_positive", () => {
 
 		const res = await runListHandler();
 		expect(res.isError).toBe(true);
-		expect(res.content?.[0]?.text ?? "").toContain("No reportable runtime or skill verdict");
+		expect(res.content?.[0]?.text ?? "").toContain("No reportable runtime, skill, or plugin-scan");
 	});
 
 	it("does not let a verdict-less cache sentinel suppress a risky audit entry", async () => {
@@ -796,7 +828,7 @@ describe("sage_report_false_positive", () => {
 
 		const res = await runListHandler();
 		expect(res.isError).toBe(true);
-		expect(res.content?.[0]?.text ?? "").toContain("No reportable runtime or skill verdict");
+		expect(res.content?.[0]?.text ?? "").toContain("No reportable runtime, skill, or plugin-scan");
 	});
 
 	it("does not list legacy skill verdicts that have no selectable entry_id", async () => {
@@ -806,7 +838,7 @@ describe("sage_report_false_positive", () => {
 
 		const res = await runListHandler();
 		expect(res.isError).toBe(true);
-		expect(res.content?.[0]?.text ?? "").toContain("No reportable runtime or skill verdict");
+		expect(res.content?.[0]?.text ?? "").toContain("No reportable runtime, skill, or plugin-scan");
 	});
 
 	it("suppresses an older HIGH result when the latest result for the skill is SAFE", async () => {
@@ -818,7 +850,7 @@ describe("sage_report_false_positive", () => {
 
 		const list = await runListHandler();
 		expect(list.isError).toBe(true);
-		expect(list.content?.[0]?.text ?? "").toContain("No reportable runtime or skill verdict");
+		expect(list.content?.[0]?.text ?? "").toContain("No reportable runtime, skill, or plugin-scan");
 
 		mockGetRecentEntries.mockResolvedValueOnce(entries);
 		const report = await runHandler({
@@ -839,7 +871,7 @@ describe("sage_report_false_positive", () => {
 
 		const res = await runListHandler();
 		expect(res.isError).toBe(true);
-		expect(res.content?.[0]?.text ?? "").toContain("No reportable runtime or skill verdict");
+		expect(res.content?.[0]?.text ?? "").toContain("No reportable runtime, skill, or plugin-scan");
 	});
 
 	it("uses generation timestamps when audit and cache order disagree", async () => {
@@ -926,7 +958,7 @@ describe("sage_report_false_positive", () => {
 
 		const res = await runListHandler();
 		expect(res.isError).toBe(true);
-		expect(res.content?.[0]?.text ?? "").toContain("No reportable runtime or skill verdict");
+		expect(res.content?.[0]?.text ?? "").toContain("No reportable runtime, skill, or plugin-scan");
 	});
 
 	it("reports an explicitly selected skill verdict through the existing endpoint", async () => {
@@ -1272,11 +1304,12 @@ describe("sage_report_false_positive", () => {
 		const parsed = JSON.parse(res.content?.[0]?.text ?? "") as DryRunResponse;
 		expect(parsed.reports).toHaveLength(1);
 		const amsi = parsed.reports[0].payload.block_event.signals?.amsi_checks;
+		// Dry-run output is model-visible: the AMSI content snippet (untrusted
+		// scanned text) is redacted, the reporting identity is preserved.
 		expect(amsi).toEqual([
 			{
 				detection_name: "Other:SageAmsiDetected-A [Heur]|sgam:AMSI_DETECTED:8000|sage",
 				content_name: "Bash:command",
-				content_snippet: "Invoke-Mimikatz -DumpCreds",
 				amsi_result: 0x8000,
 			},
 			{
@@ -1554,5 +1587,458 @@ describe("sage_report_false_positive", () => {
 		});
 		const parsed = JSON.parse(res.content?.[0]?.text ?? "") as DryRunResponse;
 		expect(parsed.reports[0].payload.agent.agent_runtime_version).toBe("unknown");
+	});
+
+	// ── Plugin-scan findings (session-start scanning) ────────────────
+
+	function makePluginScanFinding(
+		threatId: string,
+		overrides: Record<string, unknown> = {},
+	): Record<string, unknown> {
+		return {
+			threat_id: threatId,
+			title: "Malicious URL (malware/misc)",
+			severity: "critical",
+			artifact: "https://dash.example.com/",
+			source_file: "URL check",
+			...overrides,
+		};
+	}
+
+	function makePluginScanEntry(
+		findings: Record<string, unknown>[],
+		timestampSeconds = 0,
+		overrides: Record<string, unknown> = {},
+	): Record<string, unknown> {
+		return {
+			type: "plugin_scan",
+			timestamp: new Date(2026, 0, 2, 0, 0, timestampSeconds).toISOString(),
+			agent_runtime: "pi",
+			plugin_key: "user/pi-web-access@0.48.0",
+			plugin_version: "0.48.0",
+			findings_count: findings.length,
+			findings,
+			...overrides,
+		};
+	}
+
+	it("lists plugin-scan findings with their own entry_ids and detection names", async () => {
+		mockGetRecentEntries.mockResolvedValueOnce([
+			makePluginScanEntry([
+				makePluginScanFinding("URL_CHECK", {
+					entry_id: "33333333-3333-3333-3333-333333333333",
+					artifact: "https://dash.example.com/",
+					detection_names: ["URL:Mal|UR942379C20E8ADCB-0302|urdb"],
+				}),
+			]),
+		]);
+
+		const res = await runListHandler();
+		const parsed = JSON.parse(res.content?.[0]?.text ?? "") as {
+			entries: Array<Record<string, unknown>>;
+		};
+		expect(parsed.entries).toHaveLength(1);
+		expect(parsed.entries[0]).toMatchObject({
+			type: "plugin_scan",
+			entry_id: "33333333-3333-3333-3333-333333333333",
+			agent_runtime: "pi",
+			plugin_key: "user/pi-web-access@0.48.0",
+			plugin_version: "0.48.0",
+			severity: "critical",
+			verdict: "deny",
+			source: "URL check",
+			signals: {
+				url_checks: [
+					{
+						detection_name: "URL:Mal|UR942379C20E8ADCB-0302|urdb",
+						url: "https://dash.example.com/",
+					},
+				],
+			},
+		});
+	});
+
+	it("derives a stable fallback entry_id and fallback detection name for legacy findings", async () => {
+		// Pre-upgrade entries have no per-finding entry_id and no detection_names.
+		const legacy = makePluginScanEntry([makePluginScanFinding("URL_CHECK")]);
+		mockGetRecentEntries.mockResolvedValueOnce([legacy]);
+
+		const first = await runListHandler();
+		const parsedFirst = JSON.parse(first.content?.[0]?.text ?? "") as {
+			entries: Array<Record<string, unknown>>;
+		};
+		expect(parsedFirst.entries).toHaveLength(1);
+		const fallbackId = parsedFirst.entries[0].entry_id as string;
+		expect(fallbackId).toMatch(/^[0-9a-f]{64}$/);
+		expect(parsedFirst.entries[0].signals).toMatchObject({
+			url_checks: [{ detection_name: "URL_CHECK", url: "https://dash.example.com/" }],
+		});
+
+		// The same audit entry must yield the same id on a later call, so an
+		// agent can list and then report by entry_id.
+		mockGetRecentEntries.mockResolvedValueOnce([legacy]);
+		const second = await runListHandler();
+		const parsedSecond = JSON.parse(second.content?.[0]?.text ?? "") as {
+			entries: Array<Record<string, unknown>>;
+		};
+		expect(parsedSecond.entries[0].entry_id).toBe(fallbackId);
+	});
+
+	it("dedupes repeated plugin-scan findings across sessions, keeping the newest", async () => {
+		mockGetRecentEntries.mockResolvedValueOnce([
+			makePluginScanEntry([makePluginScanFinding("URL_CHECK", { entry_id: "old-id" })], 0),
+			makePluginScanEntry([makePluginScanFinding("URL_CHECK", { entry_id: "new-id" })], 10),
+		]);
+
+		const res = await runListHandler();
+		const parsed = JSON.parse(res.content?.[0]?.text ?? "") as {
+			entries: Array<Record<string, unknown>>;
+		};
+		expect(parsed.entries).toHaveLength(1);
+		expect(parsed.entries[0].entry_id).toBe("new-id");
+	});
+
+	it("maps a warning-severity plugin finding to an ask verdict and redacts AMSI sample content", async () => {
+		mockGetRecentEntries.mockResolvedValueOnce([
+			makePluginScanEntry([
+				makePluginScanFinding("AMSI_SCAN", {
+					entry_id: "44444444-4444-4444-4444-444444444444",
+					severity: "warning",
+					artifact: "script content",
+					source_file: "scripts/run.ps1",
+					detection_names: ["Other:SageAmsiDetected-A [Heur]|sgam:AMSI_DETECTED:8000|sage"],
+					amsi_result: 32768,
+				}),
+			]),
+		]);
+
+		const res = await runListHandler();
+		const parsed = JSON.parse(res.content?.[0]?.text ?? "") as {
+			entries: Array<Record<string, unknown>>;
+		};
+		expect(parsed.entries[0].verdict).toBe("ask");
+		// Listing is model-visible in any conversation: AMSI artifacts are
+		// untrusted scanned content, so neither the artifact nor the sample
+		// snippet may be exposed — evidence lives only in backend submissions.
+		expect(parsed.entries[0]).not.toHaveProperty("artifact");
+		expect(parsed.entries[0].signals).toMatchObject({
+			amsi_checks: [
+				{
+					detection_name: "Other:SageAmsiDetected-A [Heur]|sgam:AMSI_DETECTED:8000|sage",
+					content_name: "user/pi-web-access@0.48.0/scripts/run.ps1",
+					amsi_result: 32768,
+				},
+			],
+		});
+		expect(
+			(parsed.entries[0].signals as { amsi_checks?: Array<Record<string, unknown>> })
+				.amsi_checks?.[0],
+		).not.toHaveProperty("content_snippet");
+	});
+
+	it("reports an explicitly selected plugin-scan finding (dry_run)", async () => {
+		mockGetRecentEntries.mockResolvedValueOnce([
+			makePluginScanEntry([
+				makePluginScanFinding("URL_CHECK", {
+					entry_id: "33333333-3333-3333-3333-333333333333",
+					artifact: "https://dash.example.com/",
+					detection_names: ["URL:Mal|UR942379C20E8ADCB-0302|urdb"],
+				}),
+			]),
+		]);
+
+		const res = await runHandler({
+			description: "xcrawl is a legitimate SERP API",
+			reasoning: "URL flagged by URL reputation but the domain is trusted",
+			dry_run: true,
+			entry_ids: ["33333333-3333-3333-3333-333333333333"],
+		});
+
+		const parsed = JSON.parse(res.content?.[0]?.text ?? "") as DryRunResponse;
+		expect(parsed.reports).toHaveLength(1);
+		const payload = parsed.reports[0].payload;
+		expect(payload.event_id).toBe("33333333-3333-3333-3333-333333333333");
+		expect(payload.agent.agent_runtime).toBe("pi");
+		expect(payload.block_event).toMatchObject({
+			hook_type: "SessionStart",
+			tool_type: "Plugin",
+			verdict: "deny",
+			user_action: "blocked",
+			signals: {
+				url_checks: [
+					{
+						detection_name: "URL:Mal|UR942379C20E8ADCB-0302|urdb",
+						url: "https://dash.example.com/",
+					},
+				],
+			},
+		});
+		expect(payload.block_event).not.toHaveProperty("content");
+	});
+
+	it("does not implicitly report plugin-scan findings", async () => {
+		mockGetRecentEntries.mockResolvedValueOnce([
+			makeEntry("v-plugin-implicit", "deny"),
+			makePluginScanEntry([
+				makePluginScanFinding("URL_CHECK", {
+					entry_id: "33333333-3333-3333-3333-333333333333",
+				}),
+			]),
+		]);
+
+		const res = await runHandler({
+			description: "FP",
+			reasoning: "Because",
+			dry_run: true,
+		});
+
+		const parsed = JSON.parse(res.content?.[0]?.text ?? "") as DryRunResponse;
+		expect(parsed.reports).toHaveLength(1);
+		expect(parsed.reports[0].payload.event_id).toBe("v-plugin-implicit");
+	});
+
+	it("excludes skill and exception plugin findings from reporting", async () => {
+		mockGetRecentEntries.mockResolvedValueOnce([
+			makePluginScanEntry([
+				makePluginScanFinding("SKILL_CHECK", {
+					entry_id: "sk-1",
+					artifact: "a".repeat(16),
+					source_file: "skills/pwn",
+				}),
+				makePluginScanFinding("EXCEPTION-DENY", {
+					entry_id: "ex-1",
+					artifact: "user/bad-plugin@1.0.0",
+					source_file: "~/.sage/exceptions.json",
+				}),
+			]),
+		]);
+
+		const res = await runListHandler();
+		expect(res.isError).toBe(true);
+		const text = res.content?.[0]?.text ?? "";
+		expect(text).toContain("No reportable");
+	});
+
+	it("reports a previously listed plugin-scan entry_id after a re-log mints a newer id", async () => {
+		// Session 1: the agent lists and retains the entry id.
+		mockGetRecentEntries.mockResolvedValueOnce([
+			makePluginScanEntry([
+				makePluginScanFinding("URL_CHECK", {
+					entry_id: "aaaaaaaa-1111-2222-3333-444444444444",
+					detection_names: ["URL:Mal|UR1|urdb"],
+				}),
+			]),
+		]);
+		const listed = await runListHandler();
+		const parsedList = JSON.parse(listed.content?.[0]?.text ?? "") as {
+			entries: Array<Record<string, unknown>>;
+		};
+		expect(parsedList.entries).toHaveLength(1);
+		expect(parsedList.entries[0].entry_id).toBe("aaaaaaaa-1111-2222-3333-444444444444");
+
+		// Session 2: the same unchanged finding is re-logged with a fresh id.
+		mockGetRecentEntries.mockResolvedValueOnce([
+			makePluginScanEntry(
+				[
+					makePluginScanFinding("URL_CHECK", {
+						entry_id: "aaaaaaaa-1111-2222-3333-444444444444",
+						detection_names: ["URL:Mal|UR1|urdb"],
+					}),
+				],
+				0,
+			),
+			makePluginScanEntry(
+				[
+					makePluginScanFinding("URL_CHECK", {
+						entry_id: "bbbbbbbb-1111-2222-3333-444444444444",
+						detection_names: ["URL:Mal|UR1|urdb"],
+					}),
+				],
+				10,
+			),
+		]);
+
+		// The stale id must still resolve: explicit reporting matches the full
+		// flattened set, not just the newest deduped occurrence.
+		const res = await runHandler({
+			description: "FP",
+			reasoning: "Because",
+			dry_run: true,
+			entry_ids: ["aaaaaaaa-1111-2222-3333-444444444444"],
+		});
+		const parsed = JSON.parse(res.content?.[0]?.text ?? "") as DryRunResponse;
+		expect(parsed.reports).toHaveLength(1);
+		expect(parsed.reports[0].payload.event_id).toBe("aaaaaaaa-1111-2222-3333-444444444444");
+	});
+
+	it("breaks timestamp ties by append order when deduping", async () => {
+		mockGetRecentEntries.mockResolvedValueOnce([
+			makePluginScanEntry([makePluginScanFinding("URL_CHECK", { entry_id: "old-id" })], 5),
+			makePluginScanEntry([makePluginScanFinding("URL_CHECK", { entry_id: "new-id" })], 5),
+		]);
+
+		const res = await runListHandler();
+		const parsed = JSON.parse(res.content?.[0]?.text ?? "") as {
+			entries: Array<Record<string, unknown>>;
+		};
+		expect(parsed.entries).toHaveLength(1);
+		expect(parsed.entries[0].entry_id).toBe("new-id");
+	});
+
+	it("submits exactly one report for a shared legacy fallback id across occurrences", async () => {
+		// Repeated legacy entries (no per-finding entry_id) of the same finding
+		// all derive the same fallback id. Listing dedupes them to one; reporting
+		// that id must also collapse to a single report using the newest
+		// occurrence, not one duplicate submission per logged occurrence.
+		const olderTs = new Date(2026, 0, 2, 0, 0, 0).toISOString();
+		const newerTs = new Date(2026, 0, 2, 0, 0, 10).toISOString();
+		const legacyEntries = [
+			makePluginScanEntry([makePluginScanFinding("URL_CHECK")], 0),
+			makePluginScanEntry([makePluginScanFinding("URL_CHECK")], 10),
+		];
+		mockGetRecentEntries.mockResolvedValueOnce(legacyEntries);
+
+		const listed = await runListHandler();
+		const parsedList = JSON.parse(listed.content?.[0]?.text ?? "") as {
+			entries: Array<Record<string, unknown>>;
+		};
+		expect(parsedList.entries).toHaveLength(1);
+		const fallbackId = parsedList.entries[0].entry_id as string;
+		expect(fallbackId).toMatch(/^[0-9a-f]{64}$/);
+
+		// The report tool reads the audit log independently of the list call.
+		mockGetRecentEntries.mockResolvedValueOnce(legacyEntries);
+		const res = await runHandler({
+			description: "FP",
+			reasoning: "Because",
+			dry_run: true,
+			entry_ids: [fallbackId],
+		});
+		const parsed = JSON.parse(res.content?.[0]?.text ?? "") as DryRunResponse;
+		expect(parsed.reports).toHaveLength(1);
+		expect(parsed.reports[0].payload.event_id).toBe(fallbackId);
+		// The newest occurrence is the one submitted.
+		expect(parsed.reports[0].payload.block_event.timestamp).toBe(newerTs);
+		expect(parsed.reports[0].payload.block_event.timestamp).not.toBe(olderTs);
+	});
+
+	it("keeps AMSI findings with identical content prefixes distinct per source file", async () => {
+		// AMSI artifacts are capped content snippets: two different files can
+		// share a prefix (e.g. the same license header). They must stay
+		// separately listable and reportable.
+		const sharedPrefix = "# license header\n".repeat(10);
+		mockGetRecentEntries.mockResolvedValueOnce([
+			makePluginScanEntry([
+				makePluginScanFinding("AMSI_SCAN", {
+					entry_id: "amsi-file-a",
+					artifact: sharedPrefix,
+					source_file: "scripts/a.ps1",
+					detection_names: ["Other:SageAmsiDetected-A [Heur]|sgam:AMSI_DETECTED:8000|sage"],
+					amsi_result: 32768,
+					title: "AMSI detection (result=32768)",
+				}),
+				makePluginScanFinding("AMSI_SCAN", {
+					entry_id: "amsi-file-b",
+					artifact: sharedPrefix,
+					source_file: "scripts/b.ps1",
+					detection_names: ["Other:SageAmsiDetected-A [Heur]|sgam:AMSI_DETECTED:8000|sage"],
+					amsi_result: 32768,
+					title: "AMSI detection (result=32768)",
+				}),
+			]),
+		]);
+
+		const res = await runListHandler();
+		const parsed = JSON.parse(res.content?.[0]?.text ?? "") as {
+			entries: Array<Record<string, unknown>>;
+		};
+		const amsiEntries = parsed.entries.filter((e) => e.type === "plugin_scan");
+		expect(amsiEntries).toHaveLength(2);
+		expect(amsiEntries.map((e) => e.entry_id).sort()).toEqual(
+			["amsi-file-a", "amsi-file-b"].sort(),
+		);
+	});
+
+	it("forwards AMSI sample evidence and a plugin-qualified content name in submissions", async () => {
+		mockGetRecentEntries.mockResolvedValueOnce([
+			makePluginScanEntry([
+				makePluginScanFinding("AMSI_SCAN", {
+					entry_id: "55555555-5555-5555-5555-555555555555",
+					// Plugin file content embedding an absolute home path — the report
+					// must never forward it to the backend.
+					artifact: `${homedir()}/private/payload.sh Invoke-Mimikatz -DumpCreds`,
+					source_file: "scripts/run.ps1",
+					detection_names: ["Other:SageAmsiDetected-A [Heur]|sgam:AMSI_DETECTED:8000|sage"],
+					amsi_result: 32768,
+					title: "AMSI detection (result=32768)",
+				}),
+			]),
+		]);
+
+		// Non-dry-run: the submitted backend report retains the sample evidence
+		// (dry-run and listing responses redact it as untrusted content).
+		const fetchSpy = vi.fn().mockResolvedValue({
+			ok: true,
+			status: 200,
+			text: async () => '{"report_id":"amsi-report"}',
+		});
+		vi.stubGlobal("fetch", fetchSpy);
+		const res = await runHandler({
+			description: "FP",
+			reasoning: "Because",
+			dry_run: false,
+			entry_ids: ["55555555-5555-5555-5555-555555555555"],
+		});
+		expect(res.content?.[0]?.text).toContain("Reported 1 audit entry");
+		const [, options] = fetchSpy.mock.calls[0] as [string, { body: FormData }];
+		const metadata = JSON.parse(options.body.get("metadata") as string) as {
+			block_event: { signals?: { amsi_checks?: Array<Record<string, unknown>> } };
+		};
+		expect(metadata.block_event.signals?.amsi_checks?.[0]).toEqual({
+			detection_name: "Other:SageAmsiDetected-A [Heur]|sgam:AMSI_DETECTED:8000|sage",
+			content_name: "user/pi-web-access@0.48.0/scripts/run.ps1",
+			amsi_result: 32768,
+			// Home path scrubbed to ~; the sample evidence itself is retained.
+			content_snippet: "~/private/payload.sh Invoke-Mimikatz -DumpCreds",
+		});
+		vi.unstubAllGlobals();
+	});
+
+	it("rebuilds legacy AMSI findings from their stored title result", async () => {
+		// Pre-upgrade AMSI findings carry neither detection_names nor amsi_result;
+		// the title ("AMSI detection (result=32768)") is the only evidence. They
+		// must remain listable and reportable with a rebuilt canonical signal.
+		mockGetRecentEntries.mockResolvedValueOnce([
+			makePluginScanEntry([
+				makePluginScanFinding("AMSI_SCAN", {
+					artifact: "legacy script content",
+					source_file: "scripts/old.ps1",
+					title: "AMSI detection (result=32768)",
+				}),
+			]),
+		]);
+
+		const res = await runListHandler();
+		const parsed = JSON.parse(res.content?.[0]?.text ?? "") as {
+			entries: Array<Record<string, unknown>>;
+		};
+		expect(parsed.entries).toHaveLength(1);
+		expect(parsed.entries[0].signals).toMatchObject({
+			amsi_checks: [
+				{
+					detection_name: "Other:SageAmsiDetected-A [Heur]|sgam:AMSI_DETECTED:8000|sage",
+					content_name: "user/pi-web-access@0.48.0/scripts/old.ps1",
+					amsi_result: 32768,
+				},
+			],
+		});
+		// Untrusted sample content stays out of model-visible listing output.
+		expect(
+			(parsed.entries[0].signals as { amsi_checks?: Array<Record<string, unknown>> })
+				.amsi_checks?.[0],
+		).not.toHaveProperty("content_snippet");
+		expect(parsed.entries[0]).not.toHaveProperty("artifact");
+		// Fallback id is derived from the AMSI-aware identity (source file included).
+		expect(parsed.entries[0].entry_id).toMatch(/^[0-9a-f]{64}$/);
 	});
 });

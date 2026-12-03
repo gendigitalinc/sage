@@ -1,5 +1,12 @@
 # @gendigital/sage-hook-host
 
+## 0.16.0
+
+### Patch Changes
+
+- Updated dependencies:
+  - Updated dependency `@gendigital/sage-core` to `0.16.0`
+
 ## 0.15.0
 
 ### Minor Changes

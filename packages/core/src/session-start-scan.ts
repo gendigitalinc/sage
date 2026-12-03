@@ -54,6 +54,10 @@ export function fromCachedFinding(finding: PluginFindingData): PluginFinding {
 		artifact: finding.artifact,
 		sourceFile: finding.source_file,
 		recommendations: finding.recommendations,
+		// Optional in both directions: cached findings written before these
+		// fields existed deserialize without them and re-serialize unchanged.
+		...(finding.detection_names !== undefined ? { detectionNames: finding.detection_names } : {}),
+		...(finding.amsi_result !== undefined ? { amsiResult: finding.amsi_result } : {}),
 	};
 }
 
@@ -65,6 +69,8 @@ export function toFindingData(finding: PluginFinding): PluginFindingData {
 		artifact: finding.artifact,
 		source_file: finding.sourceFile,
 		recommendations: finding.recommendations,
+		...(finding.detectionNames !== undefined ? { detection_names: finding.detectionNames } : {}),
+		...(finding.amsiResult !== undefined ? { amsi_result: finding.amsiResult } : {}),
 	};
 }
 
@@ -255,6 +261,7 @@ async function scanAllPlugins(
 				result.plugin.key,
 				result.plugin.version,
 				result.findings.map(toAuditFindingData),
+				{ agentRuntime: context.agentRuntime },
 			);
 		}
 	} catch {

@@ -1,5 +1,17 @@
 # @gendigital/sage-opencode
 
+## 0.16.0
+
+### Minor Changes
+
+- Make session-start plugin-scan findings reportable as false positives. `sage_list_audit_entries` and `sage_report_false_positive` now expose `plugin_scan` audit entries as per-finding reportable entries: each finding gets its own entry_id (with a deterministic fallback id for pre-upgrade entries), canonical `url_checks`/`file_checks`/`amsi_checks` signals, dedup per (plugin, threat, artifact) keeping the newest, and reports mapped onto `hook_type: "SessionStart"`, `tool_type: "Plugin"`. Plugin findings are global and reported only via explicit entry_ids, mirroring skill verdicts. The scanner also persists the reporting detection names (URL reputation, file reputation, AMSI label) and the raw AMSI result on findings — previously the banner showed them but the audit log discarded them — and URL-check findings now keep the full untruncated URL as their artifact.
+
+### Patch Changes
+
+- Updated dependencies:
+  - Updated dependency `@gendigital/sage-core` to `0.16.0`
+  - Updated dependency `@gendigital/sage-mcp` to `0.16.0`
+
 ## 0.15.0
 
 ### Minor Changes

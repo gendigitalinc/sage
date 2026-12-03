@@ -1,5 +1,21 @@
 # @gendigital/sage-core
 
+## 0.16.0
+
+### Minor Changes
+
+- Make session-start plugin-scan findings reportable as false positives. `sage_list_audit_entries` and `sage_report_false_positive` now expose `plugin_scan` audit entries as per-finding reportable entries: each finding gets its own entry_id (with a deterministic fallback id for pre-upgrade entries), canonical `url_checks`/`file_checks`/`amsi_checks` signals, dedup per (plugin, threat, artifact) keeping the newest, and reports mapped onto `hook_type: "SessionStart"`, `tool_type: "Plugin"`. Plugin findings are global and reported only via explicit entry_ids, mirroring skill verdicts. The scanner also persists the reporting detection names (URL reputation, file reputation, AMSI label) and the raw AMSI result on findings — previously the banner showed them but the audit log discarded them — and URL-check findings now keep the full untruncated URL as their artifact.
+
+### Patch Changes
+
+- Reduce credential-rule false positives with filename boundaries and RHS-start checks that avoid treating leading variable expansions or command substitutions as literal values. Restrict Git deletion detection to the metadata directory, wildcard contents and core metadata targets rather than arbitrary child-file cleanup. Preserve rule confidences and independent dangerous-command and literal-key detection.
+  Preserve equivalent Git wildcard targets, credential operands adjacent to shell redirections/backticks and PowerShell source-list commas. Check every exported assignment independently and retain ANSI-C quoting and literal dollar-prefixed values while still ignoring real expansion prefixes.
+  Share the transfer/archive credential-file vocabulary, documenting the intentionally narrower legacy read scope. Retain detection for trailing-star credential globs, redundant Git path segments/separators, and extensionless globs selecting Git metadata while excluding named checkpoint cleanup.
+  Keep submodule and linked-worktree metadata (`.git/modules`, `.git/worktrees`, and their descendants) protected from deletion.
+
+- Reduce Windows command false positives by requiring exact root/critical deletion targets, immediate same-file download execution, and actual PowerShell host switches for encoded commands and hidden windows. Preserve rule identities and confidence levels.
+  Keep command-position scanning responsive on repeated shell dispatches and preserve recognized executable wrappers and simple environment assignments. Keep ordinary download redirections within the command and recognize quoted SSH remote execution without treating option values or printed text as commands.
+
 ## 0.15.0
 
 ### Minor Changes

@@ -9,6 +9,12 @@ import {
 	extractUrls,
 } from "../extractors.js";
 
+import {
+	ENCODED_PAYLOAD,
+	PRINTED_POWERSHELL,
+	WINDOWS_BENIGN_WORKFLOWS,
+} from "./fixtures/windows-execution.js";
+
 describe("extractUrls", () => {
 	it("extracts simple http URL", () => {
 		expect(extractUrls("visit http://example.com for info")).toEqual(["http://example.com"]);
@@ -356,5 +362,21 @@ describe("extractFromEdit", () => {
 
 	it("handles empty input", () => {
 		expect(extractFromEdit({})).toEqual([]);
+	});
+});
+
+describe("Windows execution extraction regressions", () => {
+	it.each(
+		WINDOWS_BENIGN_WORKFLOWS,
+	)("preserves command context for lexical Windows rules: %s", (command) => {
+		expect(extractFromBash(command)[0]).toEqual({ type: "command", value: command });
+	});
+	it("strips inert encoded/hidden-window heredoc text but keeps later execution", () => {
+		const execution = `pwsh -enc ${ENCODED_PAYLOAD}`;
+		const command = `cat <<'TEXT'\n${execution} -WindowStyle Hidden\nTEXT\n${PRINTED_POWERSHELL}\n${execution}`;
+		expect(extractFromBash(command)[0]).toEqual({
+			type: "command",
+			value: `cat <<TEXT\n${PRINTED_POWERSHELL}\n${execution}`,
+		});
 	});
 });
