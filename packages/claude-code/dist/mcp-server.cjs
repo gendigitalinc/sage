@@ -37416,6 +37416,9 @@ function formatBlockReason(verdict, branding = defaultBranding) {
 }
 
 // src/hook-handlers.ts
+var CLAUDE_TOOL_MAP = {
+  PowerShell: "Bash"
+};
 function getPluginRoot() {
   return (0, import_node_path21.resolve)(__dirname, "..", "..", "..");
 }
@@ -37452,12 +37455,13 @@ async function handlePreToolUseHook(toolCall, options) {
   const config2 = options.config;
   const branding = options.branding;
   const toolName = toolCall.tool_name ?? "";
+  const canonicalToolName = canonicalizeToolName(CLAUDE_TOOL_MAP, toolName);
   const toolInput = asRecord(toolCall.tool_input);
   const sessionId = toolCall.session_id ?? "unknown";
   const toolUseId = toolCall.tool_use_id ?? "";
   const pluginRoot = options.pluginRoot ?? getPluginRoot();
   let artifacts;
-  switch (toolName) {
+  switch (canonicalToolName) {
     case "Bash": {
       const command = toolInput.command ?? "";
       if (!command) {
@@ -37502,7 +37506,7 @@ async function handlePreToolUseHook(toolCall, options) {
       agentRuntime: "claude-code",
       agentRuntimeVersion: options.agentRuntimeVersion,
       hookType: "PreToolUse",
-      toolName,
+      toolName: canonicalToolName,
       toolInput,
       artifacts,
       toolUseId
@@ -37552,7 +37556,7 @@ async function handlePostToolUseHook(hookInput, options) {
   const toolUseId = hookInput.tool_use_id ?? "";
   const sessionId = hookInput.session_id ?? "unknown";
   const toolName = hookInput.tool_name ?? "";
-  const canonicalToolName = canonicalizeToolName({}, toolName);
+  const canonicalToolName = canonicalizeToolName(CLAUDE_TOOL_MAP, toolName);
   const toolInput = asRecord(hookInput.tool_input);
   if (!toolUseId) {
     await complete(completeHook, "skipped", {

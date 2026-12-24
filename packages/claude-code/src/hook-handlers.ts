@@ -3,6 +3,7 @@ import {
 	type AmsiClientLease,
 	type Artifact,
 	type Branding,
+	type CanonicalToolType,
 	type Config,
 	canonicalizeToolName,
 	defaultBranding,
@@ -21,6 +22,16 @@ import {
 } from "@gendigital/sage-core";
 import { addPendingApproval, consumePendingApproval } from "./approval-tracker.js";
 import { artifactTypeLabel, formatBlockReason } from "./format.js";
+
+/**
+ * Claude Code tool names that differ from core's canonical vocabulary.
+ * `PowerShell` shares Bash's input (`command`) and output (`stdout`) shape. Core
+ * keys its AMSI, package and output checks on the canonical name, so passing the
+ * raw name through would silently skip them.
+ */
+const CLAUDE_TOOL_MAP: Record<string, CanonicalToolType> = {
+	PowerShell: "Bash",
+};
 
 export type HookJsonResponse = Record<string, unknown>;
 
@@ -94,13 +105,14 @@ export async function handlePreToolUseHook(
 	const config = options.config;
 	const branding = options.branding;
 	const toolName = (toolCall.tool_name ?? "") as string;
+	const canonicalToolName = canonicalizeToolName(CLAUDE_TOOL_MAP, toolName);
 	const toolInput = asRecord(toolCall.tool_input);
 	const sessionId = (toolCall.session_id ?? "unknown") as string;
 	const toolUseId = (toolCall.tool_use_id ?? "") as string;
 	const pluginRoot = options.pluginRoot ?? getPluginRoot();
 
 	let artifacts: Artifact[];
-	switch (toolName) {
+	switch (canonicalToolName) {
 		case "Bash": {
 			const command = (toolInput.command ?? "") as string;
 			if (!command) {
@@ -146,7 +158,7 @@ export async function handlePreToolUseHook(
 			agentRuntime: "claude-code",
 			agentRuntimeVersion: options.agentRuntimeVersion,
 			hookType: "PreToolUse",
-			toolName,
+			toolName: canonicalToolName,
 			toolInput,
 			artifacts,
 			toolUseId,
@@ -206,7 +218,7 @@ export async function handlePostToolUseHook(
 	const toolUseId = (hookInput.tool_use_id ?? "") as string;
 	const sessionId = (hookInput.session_id ?? "unknown") as string;
 	const toolName = (hookInput.tool_name ?? "") as string;
-	const canonicalToolName = canonicalizeToolName({}, toolName);
+	const canonicalToolName = canonicalizeToolName(CLAUDE_TOOL_MAP, toolName);
 	const toolInput = asRecord(hookInput.tool_input);
 
 	if (!toolUseId) {

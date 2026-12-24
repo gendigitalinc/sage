@@ -439,8 +439,10 @@ describe.skipIf(!IS_CONTAINER && !CAN_RUN_NATIVE)(
 				const advertised = ((init as Record<string, unknown>)?.tools as string[]) ?? [];
 				expect(advertised.length, "init.tools must be a non-empty catalog").toBeGreaterThan(0);
 
-				const { guarded } = loadToolNames();
-				const missing = guarded.filter((t) => !advertised.includes(t));
+				const { guarded, platform_dependent } = loadToolNames();
+				const missing = guarded.filter(
+					(t) => !advertised.includes(t) && !platform_dependent.includes(t),
+				);
 				expect(
 					missing,
 					`Guarded tool names missing from Claude Code's catalog (drift — Sage is blind for these): ${missing.join(", ")}`,
