@@ -2,7 +2,7 @@
   "hooks": {
     "PreToolUse": [
       {
-        "matcher": "Bash|WebFetch|Write|Edit|Read",
+        "matcher": "Bash|PowerShell|WebFetch|Write|Edit|Read",
         "hooks": [
           {
             "type": "mcp_tool",
@@ -26,7 +26,7 @@
     ],
     "PostToolUse": [
       {
-        "matcher": "Bash|WebFetch|Write|Edit|Read",
+        "matcher": "Bash|PowerShell|WebFetch|Write|Edit|Read",
         "hooks": [
           {
             "type": "mcp_tool",

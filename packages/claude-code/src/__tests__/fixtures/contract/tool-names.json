@@ -1,3 +1,4 @@
 {
-	"guarded": ["Bash", "Edit", "Read", "WebFetch", "Write"]
+	"guarded": ["Bash", "Edit", "PowerShell", "Read", "WebFetch", "Write"],
+	"platform_dependent": ["PowerShell"]
 }

@@ -1,7 +1,7 @@
 /**
  * Tool-name drift contract for Claude Code.
  *
- * Claude Code has no agent->canonical lookup map (unlike the other connectors);
+ * Claude Code mostly uses canonical names already (only PowerShell is mapped);
  * its tool-name dependency surface is two things that must stay in lockstep with
  * each other AND with Claude Code's actual tool names:
  *   1. the PreToolUse/PostToolUse matcher in hooks/hooks.json (decides whether
@@ -42,6 +42,7 @@ const DIRECT_HOOK_CONFIG = ConfigSchema.parse({
 /** Representative benign input per guarded tool (content doesn't matter; only that the tool is handled). */
 const BENIGN_INPUT: Record<string, Record<string, unknown>> = {
 	Bash: { command: "ls -la" },
+	PowerShell: { command: "Get-ChildItem" },
 	WebFetch: { url: "https://example.com" },
 	Write: { file_path: "/tmp/ok.txt", content: "ok" },
 	Edit: { file_path: "/tmp/ok.txt", old_string: "a", new_string: "b" },
@@ -101,5 +102,6 @@ describe("Claude Code tool-name drift contract", () => {
 				"unsupported_tool",
 			);
 		}
-	});
+		// Each call reloads the full rule set, which can exceed the default 5s under load.
+	}, 30_000);
 });

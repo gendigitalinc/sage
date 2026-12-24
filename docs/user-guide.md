@@ -132,7 +132,7 @@ Sage intercepts tool calls made by AI agents, extracts security-relevant artifac
 
 | Platform | Hooks / Tools |
 |----------|---------------|
-| Claude Code | `PreToolUse` on `Bash`, `WebFetch`, `Write`, `Edit`, `Read` |
+| Claude Code | `PreToolUse` on `Bash`, `PowerShell`, `WebFetch`, `Write`, `Edit`, `Read` |
 | Cursor | `beforeShellExecution`, `preToolUse` (Write, Edit, Delete, WebFetch), `beforeMCPExecution`, `beforeReadFile` |
 | VS Code (Copilot) | `PreToolUse` on all Copilot agent tools (`run_in_terminal`, `create_file`, `replace_string_in_file`, `insert_edit_into_file`, `multi_replace_string_in_file`, `read_file`, `fetch_webpage`, `apply_patch`). Hooks are installed at `~/.copilot/hooks/hooks.json`, which is also read by Copilot CLI — so protection covers CLI agent sessions too. |
 | OpenClaw | `exec`, `web_fetch`, `write`, `edit`, `read`, `apply_patch` |
@@ -775,8 +775,8 @@ Deny exceptions run first (before everything). Allow exceptions run next.
 
 Sage registers three hooks in `hooks/hooks.json`:
 
-- **PreToolUse** — Fires before `Bash`, `WebFetch`, `Write`, `Edit`, and `Read` tool calls. Runs the detection pipeline and returns a verdict.
-- **PostToolUse** — Fires after `Bash`, `WebFetch`, `Write`, `Edit`, and `Read` tool calls to scan output for prompt injection.
+- **PreToolUse** — Fires before `Bash`, `PowerShell`, `WebFetch`, `Write`, `Edit`, and `Read` tool calls. Runs the detection pipeline and returns a verdict.
+- **PostToolUse** — Fires after `Bash`, `PowerShell`, `WebFetch`, `Write`, `Edit`, and `Read` tool calls to scan output for prompt injection.
 - **SessionStart** — Fires once per session. Scans installed plugins for threats.
 
 **PreToolUse** and **PostToolUse** are `mcp_tool` hooks served by the long-lived Sage MCP server, **SessionStart** is a Node.js script.

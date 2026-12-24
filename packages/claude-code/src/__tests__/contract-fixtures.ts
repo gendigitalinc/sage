@@ -45,10 +45,15 @@ export const VOLATILE_ENVELOPE_FIELDS = [
  * dependency surface. Pinned by tool-names-contract.test.ts against both the
  * hooks.json matcher and the PreToolUse handler switch, and used as the
  * per-tool-name matrix the live drift layer verifies the agent still emits.
+ *
+ * `platform_dependent` lists the guarded names Claude Code only advertises on some
+ * hosts (PowerShell is opt-in outside Windows), so the Linux container catalog
+ * check must not require them.
  */
-export function loadToolNames(): { guarded: string[] } {
+export function loadToolNames(): { guarded: string[]; platform_dependent: string[] } {
 	return JSON.parse(readFileSync(resolve(FIXTURE_DIR, "tool-names.json"), "utf-8")) as {
 		guarded: string[];
+		platform_dependent: string[];
 	};
 }
 
